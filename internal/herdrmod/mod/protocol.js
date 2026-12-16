@@ -2,6 +2,7 @@ export const MAX_REPLY = 4194304;
 const COMMANDS=["hello","asks","ask-detail","ask-action","target","quotas","sessions","conversation","ask-context"];
 const PROVIDERS = new Set(["claude","codex","agy"]);
 const ERRORS = new Set(["busy","unavailable","not_set_up","too_large","invalid_request","not_found","conflict","unknown_outcome","preparing","internal"]);
+const MESSAGE_KEY = /^m[0-9]+-[0-9]+-[a-f0-9]{16}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const ID = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 const object = x => !!x && typeof x === "object" && !Array.isArray(x);
@@ -54,6 +55,8 @@ export function decode(stdout, kind, expectedHost=null) {
     for (const r of d.rows) {
       require(object(r) && PROVIDERS.has(r.provider) && str(r.id,128) && str(r.cwd,8192) && str(r.name,2048) && Number.isSafeInteger(r.updated_ms));
       if (r.chain !== undefined) chain(r.chain);
+      if (r.match !== undefined) require(object(r.match) && str(r.match.excerpt,2048) &&
+        str(r.match.anchor,128) && MESSAGE_KEY.test(r.match.anchor));
     }
   } else if (kind === "quotas") {
     require(Array.isArray(d.accounts) && d.accounts.length<=10000);
@@ -92,6 +95,14 @@ export function argsFor(kind, options={}) {
     return out;
   }
   if (kind === "sessions") {
+    if(options.search !== undefined) {
+      const query=options.search;
+      if(!str(query,256) || !query.trim() || utf8Bytes(query)>256 || /[\x00-\x1f\x7f-\x9f]/.test(query)) throw new BridgeError("invalid_request");
+      // QuickJS has no TextEncoder. Encode UTF-8 as one argument in the
+      // bridge's restricted alphabet, including punctuation and whitespace.
+      const hex=encodeURIComponent(query).replace(/%([0-9A-F]{2})|./g,(ch,byte)=>byte??ch.charCodeAt(0).toString(16).padStart(2,"0"));
+      push("search",hex,/^[a-fA-F0-9]{2,512}$/.test(hex));
+    }
     if(options.before) push("before",options.before,str(options.before,512)&&/^[a-zA-Z0-9._:-]+$/.test(options.before));
     return out;
   }
@@ -99,7 +110,7 @@ export function argsFor(kind, options={}) {
     push("provider",options.provider,PROVIDERS.has(options.provider)); push("id",options.id,ID.test(options.id));
     for(const key of ["before","after"]) if(options[key]) push(key,options[key],str(options[key],512)&&/^[a-zA-Z0-9._:-]+$/.test(options[key]));
     if(options.chain) { push("chain","1",!options.anchor&&!options.at); return out; }
-    if(options.anchor)push("anchor",options.anchor,/^m[0-9]+-[0-9]+-[a-f0-9]{16}$/.test(options.anchor));
+    if(options.anchor)push("anchor",options.anchor,MESSAGE_KEY.test(options.anchor));
     else if(options.at) push("at",options.at,Number.isSafeInteger(options.at)&&options.at>0);
     return out;
   }
@@ -161,7 +172,11 @@ export class Bridge {
     if(options.host && options.host!==source.host)throw new BridgeError("source_changed");
     return this.slot(async()=>{ if(!current())throw new BridgeError("superseded");let r; try { r=await this.exec(source.path,argsFor(kind,options),{on:machine,timeout:12000}); } catch { throw new BridgeError("unavailable"); }
       if(r.code!==0) throw new BridgeError("unavailable");
-      try{return decode(r.stdout,kind,source.host);}catch(e){if(e.code==="source_changed")source.host=null;throw e;}
+      try{return decode(r.stdout,kind,source.host);}catch(e){
+        if(e.code==="source_changed")source.host=null;
+        if(kind==="sessions" && options.search && e.code==="invalid_request")throw new BridgeError("update_required");
+        throw e;
+      }
     });
   }
   // A mutation is attempted once. The caller resolves uncertainty by reading,

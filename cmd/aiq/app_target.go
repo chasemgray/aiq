@@ -266,9 +266,9 @@ func (env appEnv) linkSessionTargets(ctx context.Context, data any) {
 			represented[term.CoreID+"/"+term.Address] = true
 		}
 	}
-	// Interactive providers without an exact registered conversation still have
-	// a lease row. Do not guess a transcript from its directory or title.
-	if t.failed {
+	// Only browsing includes leases without an exact conversation. A lease
+	// alone cannot match a message search.
+	if t.failed || d["search"] == true {
 		return
 	}
 	for i := range t.snapshot.Leases {
