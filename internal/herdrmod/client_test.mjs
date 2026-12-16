@@ -299,3 +299,17 @@ test('chain fields decode only when well formed, and the chain read takes no anc
   assert.equal(omissionNotice({omitted:{sessions:1}}),'1 earlier session could not be read');
   assert.equal(omissionNotice({omitted:{chain_limit:3,chain_unknown:1}}),'3 earlier sessions not shown, by the session limit · Other sessions of this chain could not be looked up');
 });
+
+test('session search is a bounded literal UTF-8 argument and validates reader anchors',()=>{
+  const search="Café [a.*] -- $(echo 'invented') 💬";
+  const args=argsFor('sessions',{search,before:'12.abc'});
+  assert.deepEqual(args.slice(0,3),['__app','sessions','--search']);
+  assert.equal(args[3].toLowerCase(),Buffer.from(search).toString('hex'));
+  assert.deepEqual(args.slice(4),['--before','12.abc']);
+  for(const invalid of ['','  ','line\nbreak','x'.repeat(257),'é'.repeat(129)])assert.throws(()=>argsFor('sessions',{search:invalid}));
+  const match={excerpt:'Invented reply',anchor:'m2-4-'+'a'.repeat(16)};
+  const session={provider:'claude',id:'invented',cwd:'/demo',name:'Example',updated_ms:1};
+  const read=match=>decode(JSON.stringify(envelope('sessions',{rows:[{...session,match}],window:{}})),'sessions');
+  assert.deepEqual(read(match).data.rows[0].match,match);
+  for(const bad of [null,{}, {...match,anchor:'../bad'}, {...match,excerpt:7}])assert.throws(()=>read(bad));
+});

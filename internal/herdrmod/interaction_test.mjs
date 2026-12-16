@@ -258,3 +258,50 @@ test('Follow keeps loaded messages when a read fails, retries, and updates skipp
   const before=reads;omitted={records:2};view.conversation.followDue=0;view.followTick(cx);await cx.drain();
   assert.equal(reads,before+1);assert.equal(view.conversation.omissions,'2 transcript records skipped by the record size limit');
 });
+
+const searchPage=(rows,cursor='',omitted={})=>({
+  host:{id:host},data:{search:true,rows,window:{scanned:1,of:cursor?2:1,cursor}},omitted
+});
+const searchRow={kind:'session',id:'invented',provider:'claude',name:'Ordinary',cwd:'/demo',updated_ms:1,
+  chain:{key:'a'.repeat(16),size:2,seq:1},match:{excerpt:'A map in a reply',anchor:'m0-1-'+'a'.repeat(16)}};
+
+test('Sessions searches selected machines through empty pages and opens the exact matching message',async()=>{
+  const {cx,view}=setup([row(1)]),source=view.sources.get('');
+  view.sources.set('elsewhere',{machine:'elsewhere'});
+  view.tab='sessions';view.machine='';view.sessionFilter.set_value('map');view.follow=true;
+  const calls=[];
+  view.bridge={read:async(machine,kind,options,current)=>{
+    assert.equal(machine,null);assert.ok(current());calls.push([kind,options]);
+    if(kind==='conversation')return {data:{messages:[{key:'first'},{anchor:true,key:searchRow.match.anchor},{key:'last'}]}};
+    return options.before?searchPage([searchRow]):searchPage([],'12.abc',{too_large:1});
+  }};
+  view.searchSessions(cx);await cx.drain();
+  assert.deepEqual(calls.map(([,o])=>[o.search,o.before]),[['map',''],['map','12.abc']]);
+  assert.equal(calls[1][1].host,host);
+  const c=view.scan.get(source);
+  assert.equal(c.scanned,2);assert.equal(c.loading,false);assert.equal(c.value.omitted.too_large,1);
+  assert.equal(c.value.data.rows.length,1);
+  view.tableSelected=[host,'claude','session','invented'].join('\u001f');
+  const actions=view.sessionsView(cx).handlers.children[1].handlers.children;
+  actions[0].handlers.click({},cx);await cx.drain();
+  assert.equal(calls[2][0],'conversation');assert.equal(calls[2][1].anchor,searchRow.match.anchor);
+  assert.equal(calls[2][1].chain,undefined);assert.equal(view.follow,false);
+  assert.equal(view.scroll.last,1);
+});
+
+test('a stopped or superseded search cannot apply a late page or keep scanning',async()=>{
+  const {cx,view}=setup([row(1)]),source=view.sources.get('');
+  view.tab='sessions';view.sessionFilter.set_value('map');
+  const reads=[];
+  view.bridge={read:(_m,_k,_o,current)=>new Promise(resolve=>reads.push({current,resolve}))};
+  view.searchSessions(cx);
+  view.sessionFilter.set_value('other');view.searchSessions(cx);
+  assert.equal(reads[0].current(),false);
+  reads[0].resolve(searchPage([searchRow],'12.abc'));
+  const buttons=view.sessionsView(cx).handlers.children[0].handlers.children;
+  buttons[1].handlers.click({},cx);
+  assert.equal(reads[1].current(),false);
+  reads[1].resolve(searchPage([searchRow],'12.abc'));await cx.drain();
+  assert.equal(reads.length,2);assert.equal(view.scan.get(source).value,null);
+  assert.ok(view.scan.get(source).stopped);
+});

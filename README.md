@@ -749,8 +749,18 @@ The native reader renders a small formatting subset from escaped text;
 document HTML and remote images do not execute or load. Replies and session
 control remain in Herdr's existing terminal.
 
-Sessions uses sortable columns and loaded-text, live, asks and worker filters.
-Select a row for its actions, or double-click it to read the conversation.
+In **Sessions**, typing filters the loaded rows. Press **Enter** or click
+**Search messages** to search conversation history on the selected machines.
+**All** sends the query to every listed machine. Each machine receives it as
+an encoded command argument, so avoid searching for secrets. Search looks
+for a literal, case-insensitive substring in the messages the reader shows,
+including older pages. Hidden setup records and tool output are excluded.
+
+Results appear as the search progresses. Select a row to see its excerpt or
+double-click to open the matching message. The live, asks and worker filters
+still apply. **Each session** shows separate hits in a rollover chain.
+**Stop search** keeps results so far. **Clear** returns to the loaded rows.
+
 New interactive launches record their verified Herdr terminal. Claude can also
 link its registered conversation; other providers keep the terminal link on
 the workspace row until an exact conversation identity is available.

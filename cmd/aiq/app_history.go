@@ -68,7 +68,7 @@ func (d appHistoryDeps) run(ctx context.Context, roots transcript.Roots, kind st
 	allowed := map[string]bool{}
 	switch kind {
 	case "sessions":
-		allowed = map[string]bool{"limit": true, "before": true}
+		allowed = map[string]bool{"limit": true, "before": true, "search": true}
 	case "conversation":
 		allowed = map[string]bool{"provider": true, "id": true, "at": true, "anchor": true, "before": true, "after": true, "chain": true}
 	case "ask-context":
@@ -118,10 +118,7 @@ func (d appHistoryDeps) run(ctx context.Context, roots transcript.Roots, kind st
 }
 
 func appHistoryTranscriptOutput(data any, partial bool, s *transcript.Session) appHistoryOutput {
-	skipped := s.Skipped
-	for _, turn := range s.Turns {
-		skipped += turn.Skipped
-	}
+	skipped := appHistorySkipped(s)
 	out := appHistoryOutput{Data: data, Partial: partial, Omitted: map[string]int{}}
 	if skipped > 0 {
 		out.Partial = true
@@ -234,6 +231,20 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 		}
 		limit = n
 	}
+	// Keep free-form text out of the bridge's argument grammar.
+	var query string
+	if encoded := opts["search"]; encoded != "" {
+		raw, err := hex.DecodeString(encoded)
+		query = strings.ToLower(string(raw))
+		if err != nil || !utf8.Valid(raw) || strings.TrimSpace(query) == "" || oneLine(query) != query {
+			return appHistoryOutput{}, appHistoryFailure("invalid_request")
+		}
+	}
+	// Amortize discovery across more files on subsequent search pages.
+	// Keep the same result bound for large sets of matches.
+	if query != "" && opts["before"] != "" && opts["limit"] == "" {
+		limit = 500
+	}
 	candidates, err := d.source.AllCandidates(ctx)
 	if err != nil {
 		return appHistoryOutput{}, appHistoryFailure("unavailable")
@@ -242,6 +253,11 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 	if err != nil {
 		return appHistoryOutput{}, err
 	}
+	// Discovery stats every path again on each page. Count its failures
+	// once, then add only failures of individual reads on later pages.
+	if query != "" && opts["before"] != "" {
+		unreadable = 0
+	}
 	names := d.source.CodexNames(ctx)
 	summaries := []transcript.Summary{}
 	scanned := 0
@@ -249,6 +265,8 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 	large := 0
 	cursor := ""
 	byID := map[string]int{}
+	var matches []appHistoryMatch
+	skipped := 0
 	parseCtx := ctx
 	parseCancel := func() {}
 	if deadline, ok := ctx.Deadline(); ok {
@@ -264,19 +282,27 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 			break
 		}
 		one, cancelOne := context.WithTimeout(parseCtx, 4*time.Second)
-		row, err := parseSummary(one, candidate.candidate.Path)
-		cancelOne()
-		if errors.Is(err, transcript.ErrBudget) {
-			slow++
-			scanned++
-			cursor = fmt.Sprintf("%d.%s", candidate.at, candidate.key)
-			if parseCtx.Err() != nil {
-				break
-			}
-			continue
+		var row transcript.Summary
+		var match appHistoryMatch
+		var err error
+		var omitted int
+		if query == "" {
+			row, err = parseSummary(one, candidate.candidate.Path)
+		} else {
+			row, match, omitted, err = d.searchSession(one, candidate.candidate.Path, query)
 		}
+		cancelOne()
+		if errors.Is(err, transcript.ErrBudget) && parseCtx.Err() != nil && scanned > 0 && query != "" {
+			// Retry with a full per-file budget at the start of the next page.
+			break
+		}
+		skipped += omitted
 		scanned++
 		cursor = fmt.Sprintf("%d.%s", candidate.at, candidate.key)
+		if errors.Is(err, transcript.ErrBudget) {
+			slow++
+			continue
+		}
 		if errors.Is(err, transcript.ErrTooLarge) {
 			large++
 			continue
@@ -302,8 +328,14 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 		if _, ok := byID[key]; ok {
 			continue
 		}
+		if query != "" {
+			matches = append(matches, match)
+		}
 		byID[key] = len(summaries)
 		summaries = append(summaries, row)
+		if query != "" && len(summaries) == 100 {
+			break
+		}
 	}
 	// Leave a little time for launch metadata and ask counts. A timed-out parse
 	// still returns the completed recent window and a cursor to continue it.
@@ -327,12 +359,15 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 			r["launcher"] = extras.activity[i].Launcher
 			r["lease_id"] = extras.activity[i].LeaseID
 		}
+		if query != "" {
+			r["match"] = matches[i]
+		}
 		if c, ok := chains.of(s.Provider, s.ID); ok {
 			r["chain"] = c
 		}
 		rows = append(rows, r)
 	}
-	if extraErr == nil {
+	if extraErr == nil && query == "" {
 		for _, s := range extras.rows {
 			started, _ := time.Parse(time.RFC3339Nano, s.Started)
 			updated, _ := time.Parse(time.RFC3339Nano, s.Updated)
@@ -344,6 +379,9 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 		cursor = ""
 	}
 	omitted := map[string]int{"older": older, "unreadable": unreadable, "slow": slow}
+	if skipped > 0 {
+		omitted["records"] = skipped
+	}
 	if large > 0 {
 		omitted["too_large"] = large
 	}
@@ -354,8 +392,55 @@ func (d appHistoryDeps) sessions(ctx context.Context, roots transcript.Roots, op
 	} else if extraErr != nil || extras.partial {
 		omitted["metadata_incomplete"] = 1
 	}
-	partial := older > 0 || unreadable > 0 || slow > 0 || large > 0 || extraErr != nil || extras.partial
-	return appHistoryOutput{Data: map[string]any{"window": map[string]any{"limit": limit, "scanned": scanned, "of": total, "cursor": cursor}, "activity": map[string]any{"known": extraErr == nil && extras.summary.Known, "live": extras.summary.Live}, "rows": rows}, Partial: partial, Omitted: omitted}, nil
+	partial := skipped > 0 || older > 0 || unreadable > 0 || slow > 0 || large > 0 || extraErr != nil || extras.partial
+	data := map[string]any{
+		"window":   map[string]any{"limit": limit, "scanned": scanned, "of": total, "cursor": cursor},
+		"activity": map[string]any{"known": extraErr == nil && extras.summary.Known, "live": extras.summary.Live},
+		"rows":     rows,
+	}
+	if query != "" {
+		data["search"] = true
+	}
+	return appHistoryOutput{Data: data, Partial: partial, Omitted: omitted}, nil
+}
+
+type appHistoryMatch struct {
+	Excerpt string `json:"excerpt"`
+	Anchor  string `json:"anchor"`
+}
+
+func appHistorySkipped(s *transcript.Session) int {
+	skipped := s.Skipped
+	for _, turn := range s.Turns {
+		skipped += turn.Skipped
+	}
+	return skipped
+}
+
+// Use the reader's exact projection, including its per-message display limit,
+// before paging. Every result has an anchor the conversation can open.
+func (d appHistoryDeps) searchSession(ctx context.Context, path, query string) (transcript.Summary, appHistoryMatch, int, error) {
+	s, _, err := d.cache.Session(ctx, path)
+	if ctx.Err() != nil || errors.Is(err, transcript.ErrPreparing) {
+		return transcript.Summary{}, appHistoryMatch{}, 0, transcript.ErrBudget
+	}
+	if err != nil || s == nil {
+		return transcript.Summary{Empty: true}, appHistoryMatch{}, 0, err
+	}
+	messages, err := appHistoryMessages(ctx, s)
+	if err != nil {
+		return transcript.Summary{}, appHistoryMatch{}, 0, transcript.ErrBudget
+	}
+	skipped := appHistorySkipped(s)
+	for _, m := range messages {
+		if ctx.Err() != nil {
+			return transcript.Summary{}, appHistoryMatch{}, 0, transcript.ErrBudget
+		}
+		if strings.Contains(strings.ToLower(m.Text), query) {
+			return transcript.Summarize(s), appHistoryMatch{Excerpt: convoSearchSnippet(m.Text, query), Anchor: m.Key}, skipped, nil
+		}
+	}
+	return transcript.Summary{Empty: true}, appHistoryMatch{}, skipped, nil
 }
 
 func (d appHistoryDeps) session(ctx context.Context, provider, id string) (*transcript.Session, error) {

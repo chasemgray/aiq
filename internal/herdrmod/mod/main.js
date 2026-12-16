@@ -1,7 +1,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, h_resizable, resizable_panel, InputState, Popover, ScrollHandle, VirtualListScrollHandle, v_virtual_list, Scrollbar, Table, TableHeader, TableBody, TableRow, TableHead, TableCell } from "gpui-base";
 import { exec, hc, machines, panes, focused, run, checking, nextCommand } from "herdr";
-import { Bridge, matchesTarget } from "./protocol.js";
+import { Bridge, matchesTarget, utf8Bytes } from "./protocol.js";
 import { Selection, machineKey, sessionKey, rowKey, groups, localTime, errorText, mergeSessionRows, terminalText, omissionNotice, quotaCountdown, quotaResetGrant, quotaMismatch, quotaDuplicateIdentities, quotaRenewals, collapseChains, sessionDivider, sameWindow, clockTime } from "./state.js";
 import { appearances, createUI, loadAppearance, saveAppearance, makeProse } from "./ui.js";
 
@@ -22,6 +22,9 @@ export default class AIQ extends View {
     this.gridScroll=VirtualListScrollHandle.new();this.groupsScroll=VirtualListScrollHandle.new();this.gridFocus=cx.focus_handle();this.gridHeight=400;this.gridWidth=800;this.groupsHeight=400;this.groupsWidth=320;this.tableSelected=null;
     this.filter=InputState.new({placeholder:"Filter sessions, projects or asks"});
     this.filter.on("change",(_e,cx)=>{this.query=this.filter.value();this.tablePage=0;this.reconcile(cx);cx.notify();});
+    this.sessionFilter=InputState.new({placeholder:"Filter rows · Enter searches messages"});
+    this.sessionFilter.on("change",(_e,cx)=>{this.scan=null;this.tableSelected=null;this.notice="";cx.notify();});
+    this.sessionFilter.on("submit",(_e,cx)=>this.searchSessions(cx));
     this.search=InputState.new({placeholder:"Find in loaded conversation"});
     this.search.on("submit",(_e,cx)=>this.findContext(cx));
     if(!checking()) {
@@ -54,9 +57,10 @@ export default class AIQ extends View {
     if(changed){this.selection.generation++;this.selection.peek=null;}
     if(before!==this.selection.ask || changed){this.detail=null;this.context=null;this.match=null;this.search.set_value("");this.prose.clear();if(row)this.loadDetail(row,cx);}
   }
-  setTab(tab,cx){this.tab=tab;this.conversation=null;this.selection.peek=null;this.context=null;this.notice="";this.prose.clear();this.refresh(cx);cx.notify();}
+  setTab(tab,cx){this.scan=null;this.tab=tab;this.conversation=null;this.selection.peek=null;this.context=null;this.notice="";this.prose.clear();this.refresh(cx);cx.notify();}
   refresh(cx) {
     if(checking())return;
+    if(this.tab==="sessions"&&this.scan){this.searchSessions(cx);return;}
     const current=machines();
     if(!current.some(m=>m.name===null))current.unshift({name:null,layout:"ready"});
     for(const m of current) {
@@ -66,6 +70,60 @@ export default class AIQ extends View {
     }
     const sources = this.tab === "quotas" ? this.sources.values() : this.sourceList();
     for(const s of sources)this.load(s,this.tab,cx);
+  }
+  // Only an explicit submit sends text to the selected machines. Each source
+  // walks its own cursor, including pages with zero matches. Editing the input
+  // or leaving the selection invalidates both queued and in-flight reads.
+  searchSessions(cx) {
+    const search=this.sessionFilter.value().trim();
+    if(!search || checking() || this.tab!=="sessions")return;
+    if(utf8Bytes(search)>256 || /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(search)){
+      this.notice="Use a single line of up to 256 UTF-8 bytes.";cx.notify();return;
+    }
+    this.notice="";this.tableSelected=null;this.lastRowClick=null;
+    const scan=this.scan=new Map();
+    const active=new Set([null,...machines().map(m=>m.name)]);
+    for(const s of this.sourceList()) {
+      if(!active.has(s.machine)){
+        scan.set(s,{error:"unavailable",scanned:0});
+        continue;
+      }
+      const c={loading:true,scanned:0,value:null};
+      scan.set(s,c);
+      const current=()=>this.scan===scan && c.loading;
+      cx.spawn(async cx=>{
+        try {
+          let before="";
+          const cursors=new Set();
+          do {
+            const e=await this.bridge.read(s.machine,"sessions",{search,before,host:c.value?.host.id??s.sessions?.value?.host.id},current);
+            if(!current())return;
+            const w=e.data.window;
+            if(e.data.search!==true||!Number.isSafeInteger(w.scanned)||w.scanned<0||!Number.isSafeInteger(w.of)||w.of<w.scanned||
+               typeof w.cursor!=="string"||e.data.rows.some(r=>!r.match))throw {code:"internal"};
+            if(Boolean(w.cursor)!==(w.of>w.scanned) || w.cursor && (!w.scanned || cursors.has(w.cursor)))throw {code:"busy"};
+            cursors.add(w.cursor);
+            if(c.value){
+              e.data.rows=mergeSessionRows(c.value.data.rows,e.data.rows);
+              for(const key of ["slow","unreadable","too_large","records","metadata_limit","metadata_timeout","metadata_incomplete"]){
+                const previous=c.value.omitted?.[key]??0;
+                if(previous)e.omitted[key]=key.startsWith("metadata_")?1:previous+(e.omitted[key]??0);
+              }
+            }
+            c.value=e;c.scanned+=w.scanned;before=w.cursor;cx.notify();
+          }while(before && current());
+        }catch(e){
+          if(!current())return;
+          c.error=e.code??"unavailable";
+          if(c.error==="source_changed"){
+            c.value=null;
+            for(const key of ["asks","sessions","quotas"])s[key]={value:null,loading:false,error:c.error};
+          }
+        }
+        if(current()){c.loading=false;cx.notify();}
+      });
+    }
+    cx.notify();
   }
   load(s,kind,cx,options={},append=false) {
     const old=this.cache(s,kind);if(old.loading || checking())return;
@@ -227,12 +285,20 @@ export default class AIQ extends View {
     }catch(e){this.notice=e.terminalReason?terminalText(e.terminalReason):errorText(e.code??"unavailable");}this.busy=false;cx.notify();});
   }
   showSessionAsks(row,cx){
-    this.tab="asks";this.conversation=null;this.section="pending";this.machine=machineKey(row.machine);this.query=row.id?"":row.workspace||row.cwd||"";this.filter.set_value(this.query);
+    this.scan=null;this.tab="asks";this.conversation=null;this.section="pending";this.machine=machineKey(row.machine);this.query=row.id?"":row.workspace||row.cwd||"";this.filter.set_value(this.query);
     const match=this.askRows().find(a=>a.host===row.host&&a.state==="open"&&a.provider===row.provider&&(row.id?a.conversation_id===row.id:a.workspace===(row.workspace||row.cwd)));
     if(match)this.choose(match,cx);else this.reconcile(cx);this.refresh(cx);cx.notify();
   }
   status(s,kind) {
-    const c=this.cache(s,kind),name=s.machine??"Here";
+    const name=s.machine??"Here";
+    const result=this.scan?.get(s);
+    if(result){
+      const remaining=result.value?.omitted?.older,omissions=omissionNotice(result.value);
+      const status=result.error?errorText(result.error):result.stopped?"Search stopped":result.loading?"Searching…":"Search complete";
+      const details=[name,status,result.scanned+" scanned",remaining?remaining+" remaining":"",omissions].filter(Boolean).join(" · ");
+      return result.error||omissions?this.ui.warning(details):this.ui.label(details,true);
+    }
+    const c=this.cache(s,kind);
     const omissions=omissionNotice(c.value),older=c.value?.omitted?.older;
     const paging=Number.isSafeInteger(older)&&older>0&&c.value?.data.window?.cursor?`${older} more transcripts available`:"";
     let ready = c.value ? "Updated "+localTime(c.value.generated_at_ms) : "";
@@ -283,7 +349,7 @@ export default class AIQ extends View {
       }).children([
         this.toolbar(cx),
         h_flex().px(24).py(8).gap(8).items_center().children([
-          this.ui.label("Machines",true),...["all",...this.sources.keys()].map(key=>this.ui.button("machine-"+key,key==="all"?"All":key||"Here",(_e,cx)=>{this.machine=key;this.tablePage=0;this.reconcile(cx);this.refresh(cx);cx.notify();},this.machine===key))
+          this.ui.label("Machines",true),...["all",...this.sources.keys()].map(key=>this.ui.button("machine-"+key,key==="all"?"All":key||"Here",(_e,cx)=>{this.scan=null;this.machine=key;this.tablePage=0;this.reconcile(cx);this.refresh(cx);cx.notify();},this.machine===key))
         ]),
         h_flex().px(24).py(4).gap(18).flex_wrap().children(this.sourceList().map(s=>this.status(s,this.tab))),
         this.notice||this.undo.length?h_flex().px(24).py(8).gap(12).items_center().children([this.ui.label(this.notice||`${this.undo.length} dismissal${this.undo.length===1?"":"s"} can be undone.`),...(this.undo.length?[this.ui.button("undo","Undo",(_e,cx)=>this.dismiss(this.undo,cx,"restore"),false,this.busy)]:[])]):null,
@@ -379,7 +445,7 @@ export default class AIQ extends View {
       if(sessions&&Number.isSafeInteger(m.session)&&m.session!==shown){for(let k=shown>=0?shown+1:data.cursor?.before?m.session:0;k<=m.session;k++)before.push(divider(k));shown=m.session;}
       const user = m.role === "user";
       const highlighted = m.anchor || this.match === m.key;
-      const header = this.ui.label(`${m.source || m.role} · ${localTime(m.at_ms)}${m.anchor ? " · matching ask" : ""}`,!user);
+      const header = this.ui.label(`${m.source || m.role} · ${localTime(m.at_ms)}${m.anchor ? (this.conversation?.row.match ? " · search match" : " · matching ask") : ""}`,!user);
       const card = v_flex().id(id+"-"+m.key).min_w(0).p(16).gap(10).rounded(6)
         .border(1).border_color(highlighted ? t.accent : t.border)
         .bg(user || highlighted ? t.raised : t.surface);
@@ -412,16 +478,23 @@ export default class AIQ extends View {
         this.ui.input(this.search).w(300)
       ]),
       c.omissions?div().px(24).child(this.ui.warning(c.omissions)):null,
-      c.loading?this.ui.panel("conversation-loading").child("Loading conversation…"):c.error?this.ui.panel("conversation-error").child(errorText(c.error)):this.messageList(c.value,this.scroll,"conversation"),
+      c.loading?this.ui.panel("conversation-loading").child("Loading conversation…"):c.error?this.ui.panel("conversation-error").child(c.error==="conflict"&&c.row.match?"The message changed. Return to Sessions and search again.":errorText(c.error)):this.messageList(c.value,this.scroll,"conversation"),
       c.value?this.pageControls(c.value,c.row,cx):null
     ].filter(Boolean));
   }
+  readSession(row,cx) {
+    if(row.match?.anchor)this.follow=false;
+    this.openConversation(row,cx,row.match?.anchor?{anchor:row.match.anchor}:{});
+  }
   sessionsView(cx) {
-    let rows=[];const seen=new Set(),q=this.query.toLowerCase();
-    for(const s of this.sourceList()){const e=s.sessions?.value;if(!e||seen.has(e.host.id))continue;seen.add(e.host.id);rows.push(...e.data.rows.map(r=>({...r,machine:s.machine,host:e.host.id})));}
-    rows=rows.filter(r=>[r.name,r.cwd,r.provider,r.machine??"Here",r.live].join(" ").toLowerCase().includes(q));
+    const searching=this.scan && [...this.scan.values()].some(c=>c.loading);
+    let rows=[];const seen=new Set(),q=this.sessionFilter.value().trim().toLowerCase();
+    for(const s of this.sourceList()){const e=(this.scan?this.scan.get(s):s.sessions)?.value;if(!e||seen.has(e.host.id))continue;seen.add(e.host.id);rows.push(...e.data.rows.map(r=>({...r,machine:s.machine,host:e.host.id})));}
+    if(!this.scan)rows=rows.filter(r=>[r.name,r.cwd,r.provider,r.machine??"Here",r.live].join(" ").toLowerCase().includes(q));
     rows=rows.filter(r=>(this.workers||!r.worker)&&(!this.hasAsks||r.pending_asks_known&&r.pending_asks>0)&&(!this.liveOnly||r.live==="live"));
     if(!this.splitChains)rows=collapseChains(rows);
+    // A search anchor belongs to one transcript, never to a chain window.
+    if(this.scan)for(const row of rows)row.readChain=false;
     const direction=this.desc?-1:1,key=this.sort;rows.sort((a,b)=>direction*(typeof a[key]==="number"?a[key]-b[key]:String(a[key]??"").localeCompare(String(b[key]??""))));
     const keyFor=r=>[r.host,r.provider,r.kind,r.id||r.lease_id||r.cwd].join("\u001f");
     const selected=rows.find(r=>keyFor(r)===this.tableSelected);
@@ -429,17 +502,23 @@ export default class AIQ extends View {
     const widths=["22%","26%","8%","8%","6%","17%","7%","6%"];
     return v_flex().h(Math.max(300,this.size.height-150)).flex_1().min_h(0).px(24).py(16).gap(14).children([
       h_flex().gap(8).items_center().flex_wrap().children([
-        this.ui.input(this.filter).w(320),
+        this.ui.input(this.sessionFilter).w(300),
+        searching?this.ui.button("stop-search","Stop search",(_e,cx)=>{
+          for(const c of this.scan.values())if(c.loading){c.stopped=true;c.loading=false;}
+          cx.notify();
+        }):this.ui.button("search-sessions","Search messages · "+(this.machine==="all"?"All machines":this.machine||"Here"),(_e,cx)=>this.searchSessions(cx),false,!q),
+        ...(this.scan?[this.ui.button("clear-search","Clear",(_e,cx)=>{this.scan=null;this.sessionFilter.set_value("");this.tableSelected=null;cx.notify();})]:[]),
         ...[["hasAsks","Has asks"],["liveOnly","Live only"],["workers","Include workers"],["splitChains","Each session"]].map(([key,text])=>this.ui.button("filter-"+key,text,(_e,cx)=>{this[key]=!this[key];this.tablePage=0;cx.notify();},this[key])),
-        this.ui.label(`${rows.length} loaded rows`,true),div().flex_1(),
-        ...this.sourceList().filter(s=>s.sessions?.value?.data.window.cursor).map(s=>this.ui.button("older-"+machineKey(s.machine),"Older · "+(s.machine??"Here"),(_e,cx)=>this.load(s,"sessions",cx,{before:s.sessions.value.data.window.cursor},true),false,s.sessions.loading))
+        this.ui.label(this.scan?`${rows.length} matches shown`:`${rows.length} loaded rows`,true),div().flex_1(),
+        ...this.sourceList().filter(s=>!this.scan&&s.sessions?.value?.data.window.cursor).map(s=>this.ui.button("older-"+machineKey(s.machine),"Older · "+(s.machine??"Here"),(_e,cx)=>this.load(s,"sessions",cx,{before:s.sessions.value.data.window.cursor},true),false,s.sessions.loading))
       ]),
       h_flex().gap(8).items_center().children([
-        this.ui.button("read-selected","Read conversation",(_e,cx)=>this.openConversation(selected,cx),false,!selected?.id),
+        this.ui.button("read-selected","Read conversation",(_e,cx)=>this.readSession(selected,cx),false,!selected?.id),
         this.ui.button("asks-selected","Review asks",(_e,cx)=>this.showSessionAsks(selected,cx),false,!selected?.pending_asks_known||selected.pending_asks<1),
         this.ui.button("terminal-selected","Go to terminal",(_e,cx)=>this.focusTerminal(selected,cx),false,this.busy||(!selected?.id&&!selected?.lease_id)||!["live","open"].includes(selected.live)&&!selected.terminal),
-        this.ui.label("Select a row · double-click to read",true)
+        this.ui.label(selected?.match?"Opens at matching message":q&&!this.scan&&!rows.length?"Press Enter to search message history":"Select a row · double-click to read",true)
       ]),
+      ...(selected?.match?[this.ui.label(selected.match.excerpt).min_w(0)]:[]),
       div().id("sessions-table-scroll").min_h(0).flex_1().child(
         Table.new("sessions-grid").flex().flex_col().flex_1().min_h(0).h_full().w_full().accessibility_label("Sessions across machines").row_count(rows.length+1).column_count(cols.length).children([
           TableHeader.new("headers").flex().flex_col().w_full().child(TableRow.new("header-row",1).flex().flex_row().items_center().w_full().children(cols.map(([key,title],i)=>TableHead.new("head-"+key,i+1).w(widths[i]).min_w(0).flex_shrink_0().p(6).child(key==="terminal"?this.ui.label(title):this.ui.button("sort-"+key,title+(this.sort===key?(this.desc?" ↓":" ↑"):""),(_e,cx)=>{this.desc=this.sort===key?!this.desc:true;this.sort=key;this.tablePage=0;cx.notify();}).px(6).w_full().truncate())))),
@@ -447,18 +526,21 @@ export default class AIQ extends View {
             div().id("session-grid-viewport").relative().flex_1().min_h(0).min_w(0).w_full().track_focus(this.gridFocus).on_size_change((size,cx)=>{if(Math.abs(this.gridHeight-size.height)>1||Math.abs(this.gridWidth-size.width)>1){this.gridHeight=size.height;this.gridWidth=size.width;cx.notify();}}).on_key_down((event,cx)=>{
               const index=rows.findIndex(r=>keyFor(r)===this.tableSelected);
               if(event.keystroke==="up"||event.keystroke==="down"){const next=Math.max(0,Math.min(rows.length-1,index+(event.keystroke==="down"?1:-1)));if(rows[next]){this.tableSelected=keyFor(rows[next]);this.gridScroll.scroll_to_item(next,"center");cx.stop_propagation();cx.notify();}}
-              const current=rows.find(r=>keyFor(r)===this.tableSelected);if(event.keystroke==="enter"&&current?.id){this.openConversation(current,cx);cx.stop_propagation();}
+              const current=rows.find(r=>keyFor(r)===this.tableSelected);if(event.keystroke==="enter"&&current?.id){this.readSession(current,cx);cx.stop_propagation();}
             }).children([
-            v_virtual_list("session-rows",rows.length,40,i=>keyFor(rows[i]),range=>rows.slice(range.start,range.end).map((r,i)=>TableRow.new("session-"+keyFor(r),range.start+i+2).flex().flex_row().items_center().h(40).w(Math.max(1,this.gridWidth)).bg(keyFor(r)===this.tableSelected?this.ui.colors().raised:this.ui.colors().surface).children(cols.map(([key],j)=>{
+            v_virtual_list("session-rows",rows.length,this.scan?60:40,i=>keyFor(rows[i]),range=>rows.slice(range.start,range.end).map((r,i)=>TableRow.new("session-"+keyFor(r),range.start+i+2).flex().flex_row().items_center().h(this.scan?60:40).w(Math.max(1,this.gridWidth)).bg(keyFor(r)===this.tableSelected?this.ui.colors().raised:this.ui.colors().surface).children(cols.map(([key],j)=>{
             let value=key==="name"?(r.name||r.id.slice(0,8)||"Workspace history")+(r.readChain?` · ${r.chain.size} sessions`:""):key==="machine"?(r.machine??"Here"):key==="pending_asks"?(r.pending_asks_known?String(r.pending_asks):"Unknown"):key==="updated_ms"?localTime(r.updated_ms):r[key];
             if(key==="name"&&!r.id)value="Recorded workspace";
             if(key==="terminal")value=r.terminal?"Linked":"—";
-            const child=this.ui.label(value).truncate();
+            const child=key==="name"&&r.match?v_flex().min_w(0).gap(3).children([
+              this.ui.label(value).truncate(),
+              this.ui.label(r.match.excerpt,true).truncate().tooltip(r.match.excerpt)
+            ]):this.ui.label(value).truncate();
             return TableCell.new("cell-"+i+"-"+j,j+1).w(widths[j]).min_w(0).flex_shrink_0().p(6).border_b(1).border_color(this.ui.colors().border).child(child);
           })))).h(Math.max(1,this.gridHeight)).w_full().track_scroll(this.gridScroll).on_item_click((key,cx)=>{
             const row=rows.find(r=>keyFor(r)===key);if(!row)return;
             const now=Date.now(),double=this.lastRowClick?.key===key&&now-this.lastRowClick.at>=0&&now-this.lastRowClick.at<350;
-            this.tableSelected=key;this.lastRowClick={key,at:now};this.gridFocus.focus();if(double&&row.id)this.openConversation(row,cx);cx.notify();
+            this.tableSelected=key;this.lastRowClick={key,at:now};this.gridFocus.focus();if(double&&row.id)this.readSession(row,cx);cx.notify();
           }),
             Scrollbar.vertical("session-rows").absolute().inset_0()
           ]))

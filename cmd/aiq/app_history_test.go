@@ -419,3 +419,70 @@ func appHistoryWriteLines(t testing.TB, path string, lines ...string) {
 }
 
 func appHistoryJSONString(s string) string { b, _ := json.Marshal(s); return string(b) }
+
+// The newer session mentions the term only in its directory and tool output.
+// The older one has a matching reply outside the newest conversation window.
+func TestAppHistorySearchReaderMessagesAcrossPages(t *testing.T) {
+	env := newAppInteractiveFixture(t).env
+	projects := t.TempDir()
+	env.input.roots = func(context.Context) (transcript.Roots, error) {
+		return transcript.Roots{ClaudeProjects: []string{projects}}, nil
+	}
+	for i := 0; i < 2; i++ {
+		id := appHistoryFixtureID(7, i)
+		path := filepath.Join(projects, "invented", id+".jsonl")
+		prompt := `{"type":"user","sessionId":"` + id + `","cwd":"/invented/map","message":{"content":"Ordinary request."}}`
+		lines := []string{prompt}
+		if i == 1 {
+			lines = append(lines, `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"lookup","input":{"query":"map"}}]}}`,
+				`{"type":"user","message":{"content":[{"type":"tool_result","content":"map in hidden output"}]}}`)
+		} else {
+			lines = append(lines, `{"type":"assistant","message":{"content":[{"type":"text","text":"Invented MAPping [a.b] for Café."}]}}`)
+			for range 45 {
+				lines = append(lines, prompt, `{"type":"assistant","message":{"content":[{"type":"text","text":"Ordinary answer."}]}}`)
+			}
+		}
+		appHistoryWriteLines(t, path, lines...)
+		at := time.Unix(100+int64(i), 0)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := appData(t, appCall(t, env, "sessions", "--search", "6d6170", "--limit", "1"))
+	cursor := first["window"].(map[string]any)["cursor"].(string)
+	if cursor == "" || len(first["rows"].([]any)) != 0 {
+		t.Fatal("search matched hidden text or lost its cursor")
+	}
+	next := appData(t, appCall(t, env, "sessions", "--search", "6d6170", "--before", cursor))
+	rows := next["rows"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("got %d results, want one conversation", len(rows))
+	}
+	hit := rows[0].(map[string]any)
+	match := hit["match"].(map[string]any)
+	if hit["id"] != appHistoryFixtureID(7, 0) || !strings.Contains(match["excerpt"].(string), "MAPping") {
+		t.Fatal("missing reply excerpt")
+	}
+	reader := appData(t, appCall(t, env, "conversation", "--provider", "claude", "--id", hit["id"].(string), "--anchor", match["anchor"].(string)))
+	found := false
+	for _, raw := range reader["messages"].([]any) {
+		m := raw.(map[string]any)
+		if m["anchor"] == true && m["role"] == "assistant" && m["key"] == match["anchor"] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("matching message did not open")
+	}
+	for q, want := range map[string]int{"[a.b] FOR CAFÉ": 1, "a.b.*": 0, "ordinary request": 2} {
+		data := appData(t, appCall(t, env, "sessions", "--search", fmt.Sprintf("%x", q)))
+		if n := len(data["rows"].([]any)); n != want {
+			t.Fatalf("query %q: got %d, want %d", q, n, want)
+		}
+	}
+	for _, bad := range []string{"", "zz", "ff", "0a", "20", strings.Repeat("ab", 257)} {
+		if appCall(t, env, "sessions", "--search", bad)["ok"] != false {
+			t.Fatal("accepted invalid search")
+		}
+	}
+}
