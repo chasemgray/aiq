@@ -1337,8 +1337,9 @@ aiq account add claude work --token-stdin       # or: aiq account login claude/w
 aiq account authorize claude/work               # quota poll grant, with its own link and code
 ```
 
-A script can pipe the token in (at most 8 KiB including the newline). Never pass
-it as an argument. aiq keeps the token in the account's home, readable by your
+To guard against terminals silently shortening a paste, aiq accepts up to 512
+bytes at the prompt. Pipe longer tokens in (at most 8 KiB including the newline).
+Never pass a token as an argument. aiq keeps it in the account's home, readable by your
 user only, on macOS too. It sets
 `CLAUDE_CODE_OAUTH_TOKEN` for that account's sessions only, so everything a session
 runs can read it. A nested aiq launch strips that token, even with

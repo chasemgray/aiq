@@ -293,24 +293,36 @@ func checkTokenFlag(sub string, rest []string, deviceAuth *bool, token bool) err
 	return nil
 }
 
+const maxTokenInput = 8 << 10
+
 // readClaudeToken reads a `claude setup-token` token from in, without echo
 // when in is a terminal.
 func readClaudeToken(in *os.File) (string, error) {
-	const maxInput = 8 << 10
 	var data []byte
 	var err error
-	if term.IsTerminal(int(in.Fd())) {
+	terminal := term.IsTerminal(int(in.Fd()))
+	if terminal {
 		fmt.Fprint(os.Stderr, "Paste the token from `claude setup-token` (it stays hidden): ")
 		data, err = term.ReadPassword(int(in.Fd()))
 		fmt.Fprintln(os.Stderr)
 	} else {
-		data, err = io.ReadAll(io.LimitReader(in, maxInput+1))
+		data, err = io.ReadAll(io.LimitReader(in, maxTokenInput+1))
 	}
 	if err != nil {
 		return "", fmt.Errorf("read the token: %w", err)
 	}
-	if len(data) > maxInput {
-		return "", fmt.Errorf("token input exceeds %d bytes", maxInput)
+	return checkClaudeTokenInput(data, terminal)
+}
+
+func checkClaudeTokenInput(data []byte, terminal bool) (string, error) {
+	// ReadPassword uses canonical input on Unix. The terminal can silently
+	// discard an oversized paste after 1023 bytes on macOS or 4095 on Linux.
+	// Stay below both cutoffs so a truncated prefix cannot replace a login.
+	if terminal && len(data) > 512 {
+		return "", errors.New("token paste exceeds 512 bytes, pipe the token to --token-stdin instead")
+	}
+	if len(data) > maxTokenInput {
+		return "", fmt.Errorf("token input exceeds %d bytes", maxTokenInput)
 	}
 	return claude.CheckToken(string(data))
 }

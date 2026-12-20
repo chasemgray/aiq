@@ -204,6 +204,21 @@ esac
 	}
 }
 
+func TestClaudeTokenPasteLimit(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		ok   bool
+	}{
+		{512, true}, {513, false}, {1023, false}, {4095, false}, {8193, false},
+	} {
+		input := strings.Repeat("a", tc.size)
+		got, err := checkClaudeTokenInput([]byte(input), true)
+		if tc.ok && (err != nil || got != input) || !tc.ok && (err == nil || got != "") {
+			t.Errorf("%d-byte paste: success = %v, want %v", tc.size, err == nil, tc.ok)
+		}
+	}
+}
+
 func TestClaudeTokenInputLimit(t *testing.T) {
 	const limit = 8 << 10
 	for _, tc := range []struct {
