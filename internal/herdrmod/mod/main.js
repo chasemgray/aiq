@@ -32,7 +32,10 @@ export default class AIQ extends View {
       cx.timer.every(30000,cx=>{if(this.visible() && !this.busy && this.tab==="asks")this.refresh(cx);});
       cx.timer.every(60000,cx=>{if(this.visible() && !this.busy && this.tab==="quotas")this.refresh(cx);});
       cx.timer.every(1000,cx=>{if(this.tab==="quotas" && this.visible())cx.notify();});
-      cx.timer.every(1000,cx=>this.followTick(cx));
+      cx.timer.every(1000,cx=>{
+        this.bridge.expire(Date.now());
+        this.followTick(cx);
+      });
       cx.spawn(async cx=>{for(;;){const command=await nextCommand();if(command==="activate"){
         const pane=panes().find(p=>p.mod==="aiq");if(pane)run("pane.focus",{pane:pane.pane});this.handle.focus();cx.notify();
       }else if(command==="focus"){this.handle.focus();}}});
