@@ -137,7 +137,26 @@ export function matchesTarget(target,live,machine=null) {
   return !w.label || label===w.label;
 }
 export class Bridge {
-  constructor(exec) { this.exec=exec; this.sources=new Map(); this.active=0; this.waiters=[]; }
+  constructor(exec) {
+    this.transport=exec; this.sources=new Map(); this.active=0; this.waiters=[]; this.deadlines=new Map();
+  }
+  // Herdr enforces the process timeout. If its completion never reaches the
+  // view, stop waiting too, so slot() can release the next queued request.
+  async exec(command,args,options) {
+    let fail;
+    const timeout=new Promise((_,reject)=>{fail=reject;});
+    this.deadlines.set(fail,Date.now()+options.timeout+2000);
+    try {
+      return await Promise.race([this.transport(command,args,options),timeout]);
+    } finally {
+      this.deadlines.delete(fail);
+    }
+  }
+  expire(now) {
+    for(const [fail,deadline] of this.deadlines) {
+      if(now>=deadline) fail(new BridgeError("unavailable"));
+    }
+  }
   async slot(fn) {
     if(this.waiters.length>=64) throw new BridgeError("busy");
     if(this.active>=4) await new Promise(resolve=>this.waiters.push(resolve));
@@ -151,7 +170,8 @@ export class Bridge {
     source.hello=this.slot(async()=>{
       let r;
       try { r=await this.exec(source.path,["__app","hello"],{on:source.machine,timeout:12000}); }
-      catch {
+      catch (error) {
+        if(error instanceof BridgeError) throw error;
         // Fixed read-only discovery handles remote GUI services with a small PATH.
         let p; try { p=await this.exec("sh",["-lc","command -v aiq"],{on:source.machine,timeout:8000}); } catch { throw new BridgeError("unavailable"); }
         const path=p.stdout?.trim();

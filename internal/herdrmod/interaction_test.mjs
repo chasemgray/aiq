@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import AIQ from './mod/main.js';
+import {Bridge} from './mod/protocol.js';
 import {context,setChecking} from './native_mock.mjs';
 import {rowKey} from './mod/state.js';
 const host='3'.repeat(32),revision='1'.repeat(64);
@@ -25,6 +26,68 @@ test('a failed refresh retains last known rows and exposes the failure',async()=
   const a=row(1),{cx,view}=setup([a]);view.bridge={read:async()=>{throw {code:'busy'};}};
   view.load(view.sources.get(''),'asks',cx);await cx.drain();
   const c=view.sources.get('').asks;assert.equal(c.error,'busy');assert.equal(c.value.data.rows[0].id,'1');assert.equal(c.loading,false);
+});
+test('stalled quota reads free all four slots, preserve cached data and allow automatic refresh',async t=>{
+  let now=100000;
+  t.mock.method(Date,'now',()=>now);
+  const cx=context(),view=new AIQ(),timers=[];
+  setChecking(false);
+  // Register the view's timers without running startup reads or the command loop.
+  view.init({}, {...cx,spawn(){},timer:{every(ms,fn){timers.push({ms,fn});}}});
+  const tick=interval=>{for(const {ms,fn} of timers) if(ms===interval) fn(cx);};
+  view.visible=()=>true;
+  view.tab='quotas';
+  const late=[];
+  const reply=generated_at_ms=>({code:0,stdout:JSON.stringify({
+    schema:1,kind:'quotas',ok:true,host:{id:host,name:'invented'},partial:false,generated_at_ms,data:{accounts:[]}
+  })});
+  view.bridge=new Bridge(()=>late.length<4 ? new Promise(resolve=>late.push(resolve)) : reply(3));
+  const sources=[...view.sources.values()];
+  for(const machine of ['one','two','three','four']){
+    const source={machine,layout:'ready'};
+    view.sources.set(machine,source);
+    sources.push(source);
+  }
+  for(const source of sources){
+    view.bridge.source(source.machine).host=host;
+    source.quotas={value:{generated_at_ms:1,data:{accounts:[]}}};
+  }
+  view.refresh(cx);
+  await new Promise(setImmediate);
+  assert.equal(late.length,4);
+  assert.ok(sources.every(s=>s.quotas.loading));
+  now+=12000;
+  tick(1000);
+  await new Promise(setImmediate);
+  assert.ok(sources.every(s=>s.quotas.loading));
+  now+=3000;
+  tick(1000);
+  await cx.drain();
+  assert.ok(sources.every(s=>!s.quotas.loading));
+  assert.ok(sources.slice(0,4).every(s=>s.quotas.error==='unavailable' && s.quotas.value.generated_at_ms===1));
+  assert.equal(sources[4].quotas.value.generated_at_ms,3);
+  now+=45000;
+  tick(60000);
+  await cx.drain();
+  for(const resolve of late) resolve(reply(2));
+  await new Promise(setImmediate);
+  assert.ok(sources.every(s=>!s.quotas.error && s.quotas.value.generated_at_ms===3));
+  assert.equal(view.bridge.active,0);
+});
+test('a lost hello clears the handshake and a lost action is never repeated',async()=>{
+  let calls=0;
+  const bridge=new Bridge(()=>{calls++;return new Promise(()=>{});});
+  const read=bridge.read(null,'quotas');
+  bridge.expire(Date.now()+16000);
+  await assert.rejects(read,e=>e.code==='unavailable');
+  assert.equal(bridge.source(null).hello,null);
+  assert.equal(calls,1);
+  bridge.source(null).host=host;
+  const write=bridge.action(null,row(1),'dismiss');
+  bridge.expire(Date.now()+16000);
+  await assert.rejects(write,e=>e.code==='unknown_outcome');
+  assert.equal(calls,2);
+  assert.equal(bridge.active,0);
 });
 test('quota TODO refreshes and copies renewal commands across the machine filter',async()=>{
   const {cx,view}=setup([row(1)]);
