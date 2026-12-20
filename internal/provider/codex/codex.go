@@ -96,11 +96,15 @@ func ImportAuth(src, home string) error {
 	return nil
 }
 
+// authEnvVars take precedence over the login in auth.json, so managed launches
+// must not inherit them.
+var authEnvVars = []string{"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"}
+
 // Env builds the child environment for a launch on the given home.
 func (p *Provider) Env(home string, native bool, inheritAuthEnv bool) []string {
 	env := os.Environ()
 	if !inheritAuthEnv {
-		env = proc.SanitizeEnv(env, "OPENAI_API_KEY", "CODEX_API_KEY")
+		env = proc.SanitizeEnv(env, authEnvVars...)
 	}
 	env = proc.SanitizeEnv(env, "CODEX_HOME")
 	if !native {
