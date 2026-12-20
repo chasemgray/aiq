@@ -50,8 +50,20 @@ type cliCredential struct {
 }
 
 // ProbeLogin reports whether Claude Code is logged in in the account home,
-// and as whom when that can be read without a refresh.
+// and as whom when that can be read without a refresh. A token counts as a
+// login until it is too old to work; it does not say whose it is.
 func ProbeLogin(home string, native bool, now time.Time) (CLILogin, error) {
+	if !native {
+		if t, ok, err := loadToken(home); err != nil || ok {
+			return CLILogin{LoggedIn: ok && !t.expired(now)}, err
+		}
+	}
+	return ProbeStoredLogin(home, native, now)
+}
+
+// ProbeStoredLogin is ProbeLogin for Claude Code's own login alone, whether or
+// not the home also has a token.
+func ProbeStoredLogin(home string, native bool, now time.Time) (CLILogin, error) {
 	dir := home
 	if native {
 		dir = paths.RealClaudeHome()
@@ -81,6 +93,11 @@ func ProbeLogin(home string, native bool, now time.Time) (CLILogin, error) {
 // account home can be read, without parsing it or calling out: a cheap
 // check made at launch, since the keychain can lock after the last poll.
 func CheckLoginReadable(home string, native bool) error {
+	if !native {
+		if _, ok, err := loadToken(home); err != nil || ok {
+			return err
+		}
+	}
 	dir := home
 	if native {
 		dir = paths.RealClaudeHome()
@@ -125,7 +142,7 @@ func CredentialStoreHint() string {
 	if runtime.GOOS == "darwin" {
 		return "unlock the login keychain (security unlock-keychain) and allow access if it asks"
 	}
-	return "check that the account home's .credentials.json is readable by your user"
+	return "check that the login files in the account home are readable by your user"
 }
 
 // parseCLICredential reads the login state from a stored credential. ok is

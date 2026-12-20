@@ -5,12 +5,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/term"
 
 	"github.com/orlenko/aiq/internal/config"
 	"github.com/orlenko/aiq/internal/fsutil"
@@ -37,12 +40,17 @@ func cmdAccount(args []string) error {
 	sub, rest := args[0], args[1:]
 	if sub == "add" || sub == "login" {
 		var err error
+		if rest, a.claudeToken, err = tokenFlag(rest); err != nil {
+			return err
+		}
 		if rest, a.codexDeviceAuth, err = loginModeFlags(rest); err != nil {
 			return err
 		}
 		if hasFlag(rest, "-h") || hasFlag(rest, "--help") {
 			rest = nil // falls through to the subcommand's usage error
 		} else if err := checkLoginFlags(sub, rest, a.codexDeviceAuth); err != nil {
+			return err
+		} else if err := checkTokenFlag(sub, rest, a.codexDeviceAuth, a.claudeToken); err != nil {
 			return err
 		}
 	}
@@ -52,12 +60,12 @@ func cmdAccount(args []string) error {
 	case "add":
 		pos := positionals(rest)
 		if len(pos) < 2 {
-			return fmt.Errorf("usage: aiq account add <%s> <name> [--no-login] [--device-auth|--browser]", config.ProviderList("|"))
+			return fmt.Errorf("usage: aiq account add <%s> <name> [--no-login] [--device-auth|--browser|--token-stdin]", config.ProviderList("|"))
 		}
 		return a.accountAdd(pos[0], pos[1], !hasFlag(rest, "--no-login"))
 	case "login":
 		if len(rest) < 1 {
-			return fmt.Errorf("usage: aiq account login <provider>/<name> [--device-auth|--browser]")
+			return fmt.Errorf("usage: aiq account login <provider>/<name> [--device-auth|--browser|--token-stdin]")
 		}
 		if err := a.accountLogin(rest[0]); err != nil {
 			return err
@@ -246,6 +254,63 @@ func checkLoginFlags(sub string, rest []string, deviceAuth *bool) error {
 	return nil
 }
 
+// tokenFlag strips --token-stdin from args. Its errors never repeat an
+// argument, which could be the token itself.
+func tokenFlag(args []string) (rest []string, token bool, err error) {
+	for _, arg := range args {
+		switch {
+		case arg == "--token-stdin":
+			token = true
+		case strings.HasPrefix(arg, "--token"):
+			return nil, false, errors.New("--token-stdin takes no value: the token is read from standard input, because other users can see arguments")
+		default:
+			rest = append(rest, arg)
+		}
+	}
+	return rest, token, nil
+}
+
+// checkTokenFlag refuses --token-stdin where it would do nothing, and an extra
+// argument beside it, which could be a token that missed standard input.
+func checkTokenFlag(sub string, rest []string, deviceAuth *bool, token bool) error {
+	if !token {
+		return nil
+	}
+	if deviceAuth != nil || hasFlag(rest, "--no-login") {
+		return errors.New("--token-stdin is a login of its own; it cannot be combined with --device-auth, --browser or --no-login")
+	}
+	want := 1
+	if sub == "add" {
+		want = 2
+	}
+	pos := positionals(rest)
+	if len(pos) > want {
+		return errors.New("too many arguments with --token-stdin: the token is read from standard input")
+	}
+	if len(pos) > 0 && pos[0] != "claude" && !strings.HasPrefix(pos[0], "claude/") {
+		return errors.New("--token-stdin applies only to Claude accounts")
+	}
+	return nil
+}
+
+// readClaudeToken reads a `claude setup-token` token from in, without echo
+// when in is a terminal.
+func readClaudeToken(in *os.File) (string, error) {
+	var data []byte
+	var err error
+	if term.IsTerminal(int(in.Fd())) {
+		fmt.Fprint(os.Stderr, "Paste the token from `claude setup-token` (it stays hidden): ")
+		data, err = term.ReadPassword(int(in.Fd()))
+		fmt.Fprintln(os.Stderr)
+	} else {
+		data, err = io.ReadAll(io.LimitReader(in, 8<<10))
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the token: %w", err)
+	}
+	return claude.CheckToken(string(data))
+}
+
 // positionals is args without its flags.
 func positionals(args []string) []string {
 	var pos []string
@@ -399,6 +464,14 @@ func (a *app) accountAdd(provider, name string, login bool) error {
 			return fmt.Errorf("%s is already the home of %s; pick another name", shortHome(acc.Home), owner)
 		}
 	}
+	// Read the token first: a bad one leaves no half-made account behind.
+	token := ""
+	if a.claudeToken && login {
+		var err error
+		if token, err = readClaudeToken(os.Stdin); err != nil {
+			return err
+		}
+	}
 	if err := a.prepareHome(acc); err != nil {
 		return err
 	}
@@ -413,6 +486,9 @@ func (a *app) accountAdd(provider, name string, login bool) error {
 	if !login {
 		return nil
 	}
+	if token != "" {
+		return a.saveClaudeToken(acc, token)
+	}
 	if err := a.accountLogin(id); err != nil {
 		return err
 	}
@@ -424,11 +500,47 @@ func (a *app) accountAdd(provider, name string, login bool) error {
 	return a.pollAndReport(id)
 }
 
+// saveClaudeToken makes a `claude setup-token` token the account's login. The
+// token names nobody, so the identity stays what the account had. The poll
+// grant remains a step of its own: it asks for a code on the standard input,
+// which a piped token has used up.
+func (a *app) saveClaudeToken(acc state.Account, token string) error {
+	now := time.Now()
+	if err := claude.SaveToken(acc.Home, token, now); err != nil {
+		return err
+	}
+	a.st.SetCLILogin(acc.ID, true, "", now)
+	a.st.LogEvent(acc.Provider, acc.ID, "login", "token", now)
+	fmt.Printf("%s logs in with a token; aiq cannot tell whose it is, so check that you made it as the right account\n", acc.ID)
+	if !claude.HasGrant(acc.Home) {
+		fmt.Printf("to let aiq read its quota, run: aiq account authorize %s\n", shellQuote(acc.ID))
+	}
+	return nil
+}
+
+// accountLoginToken replaces an account's login with a token.
+func (a *app) accountLoginToken(acc state.Account) error {
+	if acc.Native {
+		return fmt.Errorf("%s runs on your real Claude Code login; a token needs an account of its own: aiq account add claude <name> --token-stdin", acc.ID)
+	}
+	token, err := readClaudeToken(os.Stdin)
+	if err != nil {
+		return err
+	}
+	if err := a.prepareHome(acc); err != nil {
+		return err
+	}
+	return a.saveClaudeToken(acc, token)
+}
+
 // accountLogin runs the provider's browser login inside the account home.
 func (a *app) accountLogin(id string) error {
 	acc, err := a.st.GetAccount(id)
 	if err != nil {
 		return err
+	}
+	if a.claudeToken {
+		return a.accountLoginToken(acc)
 	}
 	if err := a.prepareHome(acc); err != nil {
 		return err
@@ -448,7 +560,7 @@ func (a *app) accountLogin(id string) error {
 		}
 		// Read the stored credential rather than asking the CLI, which run
 		// from inside another Claude Code session can answer for that one.
-		login, err := claude.ProbeLogin(acc.Home, acc.Native, time.Now())
+		login, err := claude.ProbeStoredLogin(acc.Home, acc.Native, time.Now())
 		if err != nil {
 			return err
 		}
@@ -466,6 +578,10 @@ func (a *app) accountLogin(id string) error {
 		}
 		if !acc.Native {
 			claude.MarkLoggedIn(acc.Home, email)
+			// A token outranks the stored login in every launch.
+			if err := claude.DeleteToken(acc.Home); err != nil {
+				return fmt.Errorf("%s is logged in, but its old token is still in use: %w", id, err)
+			}
 		}
 		// With a poll grant, the identity is the account whose quota aiq
 		// reads. A login as someone else must not overwrite it, or the
