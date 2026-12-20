@@ -15,9 +15,9 @@ import (
 func TestPersistentCoreEnvironmentCannotBypassRouting(t *testing.T) {
 	env := ChildEnv([]string{"HOME=/invented/home", "PATH=/invented/bin", "AIQ_DATA_DIR=/invented/data", "AIQ_CONFIG=/invented/config",
 		"AIQ_BYPASS=1", "AIQ_CHAIN=codex\x1f123\x1f/invented/wrapper", "AIQ_LONG=1", "AIQ_LEASE=12", "AIQ_DEPTH=8", "AIQ_ROOT=5",
-		"ANTHROPIC_AUTH_TOKEN=fiction", "OPENAI_API_KEY=fiction", "CODEX_API_KEY=fiction", "TMUX=fiction", "HC_SOCKET=/invented/core.sock"}, "herdr:fixture", 3)
+		"ANTHROPIC_AUTH_TOKEN=fiction", "OPENAI_API_KEY=fiction", "CODEX_API_KEY=fiction", "CODEX_ACCESS_TOKEN=fiction", "TMUX=fiction", "HC_SOCKET=/invented/core.sock"}, "herdr:fixture", 3)
 	got := strings.Join(env, "\n")
-	for _, key := range []string{"AIQ_BYPASS=", "AIQ_CHAIN=", "AIQ_LONG=", "AIQ_LEASE=", "AIQ_DEPTH=", "AIQ_ROOT=", "AUTH_TOKEN=", "API_KEY=", "TMUX="} {
+	for _, key := range []string{"AIQ_BYPASS=", "AIQ_CHAIN=", "AIQ_LONG=", "AIQ_LEASE=", "AIQ_DEPTH=", "AIQ_ROOT=", "AUTH_TOKEN=", "ACCESS_TOKEN=", "API_KEY=", "TMUX="} {
 		if strings.Contains(got, key) {
 			t.Fatalf("inherited routing/auth override %s survived", key)
 		}
