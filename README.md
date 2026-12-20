@@ -1337,12 +1337,15 @@ aiq account add claude work --token-stdin       # or: aiq account login claude/w
 aiq account authorize claude/work               # quota poll grant, with its own link and code
 ```
 
-A script can pipe the token in. Never pass it as an argument. aiq keeps the token
-in the account's home, readable by your user only, on macOS too. It sets
+A script can pipe the token in (at most 8 KiB including the newline). Never pass
+it as an argument. aiq keeps the token in the account's home, readable by your
+user only, on macOS too. It sets
 `CLAUDE_CODE_OAUTH_TOKEN` for that account's sessions only, so everything a session
-runs can read it. A token does not say whose it is: aiq cannot warn when it belongs
-to another account than the poll grant. aiq stops routing to the account one year
-after the token was added; run `account login` with a new one before that.
+runs can read it. A nested aiq launch strips that token, even with
+`--inherit-auth-env` and even after rotation. A token does not say whose it is.
+aiq cannot warn if the token and poll grant belong to different accounts.
+aiq stops routing to the account one year after the token was added. Run
+`account login` with a new one before that.
 `aiq account login claude/work` without the flag goes back to the browser login and
 deletes the stored token, which stays valid: Anthropic documents no way to revoke
 one, so guard it like a password. Token sessions have no Remote Control and no

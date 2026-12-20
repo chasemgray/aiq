@@ -26,7 +26,7 @@ import (
 // precedence (cloud-provider flags and ANTHROPIC_* rank above the stored
 // login), so managed launches must not inherit them.
 var authEnvVars = []string{
-	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", tokenEnvVar,
+	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
 	"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 }
 
@@ -43,17 +43,18 @@ func OverlaySpec(home string) overlay.Spec {
 	// first write and lose one side's changes at the next sync. It is seeded
 	// from the real ~/.claude.json when the account is created (see Seed).
 	return overlay.Spec{
-		Real:         paths.RealClaudeHome(),
-		Overlay:      home,
-		Exclude:      []string{".credentials.json", ".credentials.json.bak", ".claude.json", ".claude.json.backup"},
-		SkipPrefixes: []string{".DS_Store", ".aiq-"},
+		Real:    paths.RealClaudeHome(),
+		Overlay: home,
+		Exclude: []string{".credentials.json", ".credentials.json.bak", ".claude.json", ".claude.json.backup"},
+		// WriteFileAtomic prepends a dot to the destination basename.
+		SkipPrefixes: []string{".DS_Store", ".aiq-", "." + tokenFile + ".tmp-"},
 		LockDir:      paths.LocksDir(),
 	}
 }
 
 // baseEnv strips auth overrides and any inherited config-dir pointer.
 func baseEnv(inheritAuthEnv bool) []string {
-	env := os.Environ()
+	env := proc.ProviderEnv(inheritAuthEnv)
 	if !inheritAuthEnv {
 		env = proc.SanitizeEnv(env, authEnvVars...)
 	} else if t := os.Getenv(tokenEnvVar); t != "" && t == parentToken() {
@@ -76,7 +77,7 @@ func (p *Provider) Env(home string, native bool, inheritAuthEnv bool) []string {
 		return env
 	}
 	if t, ok, _ := loadToken(home); ok {
-		env = append(env, tokenEnvVar+"="+t.Token)
+		env = proc.WithClaudeToken(env, t.Token)
 	}
 	return env
 }

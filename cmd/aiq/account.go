@@ -296,6 +296,7 @@ func checkTokenFlag(sub string, rest []string, deviceAuth *bool, token bool) err
 // readClaudeToken reads a `claude setup-token` token from in, without echo
 // when in is a terminal.
 func readClaudeToken(in *os.File) (string, error) {
+	const maxInput = 8 << 10
 	var data []byte
 	var err error
 	if term.IsTerminal(int(in.Fd())) {
@@ -303,10 +304,13 @@ func readClaudeToken(in *os.File) (string, error) {
 		data, err = term.ReadPassword(int(in.Fd()))
 		fmt.Fprintln(os.Stderr)
 	} else {
-		data, err = io.ReadAll(io.LimitReader(in, 8<<10))
+		data, err = io.ReadAll(io.LimitReader(in, maxInput+1))
 	}
 	if err != nil {
 		return "", fmt.Errorf("read the token: %w", err)
+	}
+	if len(data) > maxInput {
+		return "", fmt.Errorf("token input exceeds %d bytes", maxInput)
 	}
 	return claude.CheckToken(string(data))
 }

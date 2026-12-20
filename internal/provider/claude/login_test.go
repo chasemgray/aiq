@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -75,5 +76,22 @@ func TestProbeLoginReadsFileWithoutNetworkWhenTokenLapsed(t *testing.T) {
 	write("{")
 	if _, err := ProbeLogin(home, false, now); err == nil {
 		t.Fatal("an unreadable credential should be an error, not a verdict")
+	}
+}
+
+func TestLockedKeychainIsNotALogout(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("only macOS probes the keychain")
+	}
+	bin, home := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "security"), []byte("#!/bin/sh\necho 'keychain locked' >&2\nexit 36\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	if _, err := ProbeLogin(home, false, time.Now()); err == nil || !strings.Contains(err.Error(), "security exit 36") {
+		t.Fatalf("locked keychain should make login state unknown: %v", err)
+	}
+	if err := CheckLoginReadable(home, false); err == nil {
+		t.Error("launch treated a locked keychain as readable")
 	}
 }

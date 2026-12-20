@@ -93,8 +93,8 @@ func (t storedToken) expired(now time.Time) bool {
 	return now.After(time.Unix(t.AddedAt, 0).Add(tokenLife))
 }
 
-// parentToken is the token aiq gave the session this process runs in, or "".
-// It belongs to that session's account, never to one launched from it.
+// parentToken also catches a matching stored token if a wrapper removed
+// the launch marker. Rotation is handled separately by proc.ProviderEnv.
 func parentToken() string {
 	dir := os.Getenv("CLAUDE_CONFIG_DIR")
 	if dir == "" {

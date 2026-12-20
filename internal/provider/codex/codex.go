@@ -98,7 +98,7 @@ func ImportAuth(src, home string) error {
 
 // Env builds the child environment for a launch on the given home.
 func (p *Provider) Env(home string, native bool, inheritAuthEnv bool) []string {
-	env := os.Environ()
+	env := proc.ProviderEnv(inheritAuthEnv)
 	if !inheritAuthEnv {
 		env = proc.SanitizeEnv(env, "OPENAI_API_KEY", "CODEX_API_KEY")
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/orlenko/aiq/internal/overlay"
 )
 
 const inventedToken = "invented-token-for-tests-0001"
@@ -127,6 +129,33 @@ func TestProbeLoginWithAToken(t *testing.T) {
 	for _, err := range []error{probeErr, CheckLoginReadable(home, false)} {
 		if err == nil || strings.Contains(err.Error(), inventedToken) {
 			t.Errorf("damaged token file: %v", err)
+		}
+	}
+}
+
+func TestOverlaySkipsInterruptedTokenWrite(t *testing.T) {
+	real, first, second := t.TempDir(), t.TempDir(), t.TempDir()
+	// An interrupted fsutil.WriteFileAtomic can leave this beside the login.
+	name := "." + tokenFile + ".tmp-123456"
+	path := filepath.Join(first, name)
+	if err := os.WriteFile(path, []byte(inventedToken), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, home := range []string{first, second} {
+		spec := OverlaySpec(home)
+		spec.Real = real
+		spec.LockDir = t.TempDir()
+		if _, err := overlay.Sync(spec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, home := range []string{real, second} {
+		if _, err := os.Lstat(filepath.Join(home, name)); !os.IsNotExist(err) {
+			t.Error("interrupted token write escaped its home")
 		}
 	}
 }

@@ -285,7 +285,7 @@ func cmdRun(provider string, args []string) error {
 			fmt.Fprintf(os.Stderr, "aiq: `%s %s` acts on your real home, not on a pool account; pool logins are `aiq account login <provider>/<name>`\n", provider, f.rest[0])
 		}
 		a.close()
-		return a.execProvider(provider, f.rest, os.Environ(), "")
+		return a.execProvider(provider, f.rest, proc.ProviderEnv(true), "")
 	}
 	if !auto {
 		if _, err := a.binary(provider); err != nil {
