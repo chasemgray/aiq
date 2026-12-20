@@ -372,6 +372,8 @@ func (a *app) checkAccount(r *doctorReport, acc state.Account, now time.Time, st
 			switch why := pool.CLILoginProblem(acc, u); {
 			case why != "":
 				check(false, &need.login, "%s: %s", acc.ID, why)
+			case !acc.Native && claude.HasToken(acc.Home):
+				check(true, nil, "%s: CLI logs in with a token (it does not say whose)", acc.ID)
 			case u.CLIIdentity == "":
 				check(true, nil, "%s: CLI logged in (not yet verified as whom: its access token has expired; the next session refreshes it)", acc.ID)
 			default:

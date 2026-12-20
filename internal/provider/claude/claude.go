@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"golang.org/x/term"
@@ -25,7 +26,7 @@ import (
 // precedence (cloud-provider flags and ANTHROPIC_* rank above the stored
 // login), so managed launches must not inherit them.
 var authEnvVars = []string{
-	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+	"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
 	"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
 }
 
@@ -42,19 +43,22 @@ func OverlaySpec(home string) overlay.Spec {
 	// first write and lose one side's changes at the next sync. It is seeded
 	// from the real ~/.claude.json when the account is created (see Seed).
 	return overlay.Spec{
-		Real:         paths.RealClaudeHome(),
-		Overlay:      home,
-		Exclude:      []string{".credentials.json", ".credentials.json.bak", ".claude.json", ".claude.json.backup"},
-		SkipPrefixes: []string{".DS_Store", ".aiq-"},
+		Real:    paths.RealClaudeHome(),
+		Overlay: home,
+		Exclude: []string{".credentials.json", ".credentials.json.bak", ".claude.json", ".claude.json.backup"},
+		// WriteFileAtomic prepends a dot to the destination basename.
+		SkipPrefixes: []string{".DS_Store", ".aiq-", "." + tokenFile + ".tmp-"},
 		LockDir:      paths.LocksDir(),
 	}
 }
 
 // baseEnv strips auth overrides and any inherited config-dir pointer.
 func baseEnv(inheritAuthEnv bool) []string {
-	env := os.Environ()
+	env := proc.ProviderEnv(inheritAuthEnv)
 	if !inheritAuthEnv {
 		env = proc.SanitizeEnv(env, authEnvVars...)
+	} else if t := os.Getenv(tokenEnvVar); t != "" && t == parentToken() {
+		env = proc.SanitizeEnv(env, tokenEnvVar)
 	}
 	// An inherited CLAUDE_CONFIG_DIR from a routed parent must not leak
 	// into a differently routed child; the real one is re-derived below.
@@ -64,8 +68,23 @@ func baseEnv(inheritAuthEnv bool) []string {
 	return env
 }
 
-// Env builds the child environment for a launch on the given home.
+// Env builds the child environment for a launch on the given home, with the
+// home's token when it logs in with one. A token the caller asked to inherit
+// stays.
 func (p *Provider) Env(home string, native bool, inheritAuthEnv bool) []string {
+	env := loginEnv(home, native, inheritAuthEnv)
+	if native || slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, tokenEnvVar+"=") }) {
+		return env
+	}
+	if t, ok, _ := loadToken(home); ok {
+		env = proc.WithClaudeToken(env, t.Token)
+	}
+	return env
+}
+
+// loginEnv is Env without the home's token, which would otherwise answer for
+// the Claude Code login that Login makes and AuthStatus asks about.
+func loginEnv(home string, native bool, inheritAuthEnv bool) []string {
 	env := baseEnv(inheritAuthEnv)
 	if !native {
 		env = append(env, "CLAUDE_CONFIG_DIR="+home)
@@ -83,7 +102,7 @@ func userHome() string {
 // Login runs `claude auth login` interactively inside the account home.
 func (p *Provider) Login(home string, native bool) error {
 	fmt.Fprintln(os.Stderr, "Running `claude auth login` — authenticate in the browser as the account you are enrolling.")
-	code, err := proc.RunInteractive(p.Command([]string{"auth", "login"}, p.Env(home, native, false)))
+	code, err := proc.RunInteractive(p.Command([]string{"auth", "login"}, loginEnv(home, native, false)))
 	if err != nil {
 		return fmt.Errorf("claude auth login: %w", err)
 	}
@@ -95,7 +114,7 @@ func (p *Provider) Login(home string, native bool) error {
 
 // AuthStatus reports the email logged in for a home ("" when logged out).
 func (p *Provider) AuthStatus(home string, native bool) (email string, loggedIn bool, err error) {
-	cmd := p.Command([]string{"auth", "status"}, p.Env(home, native, false))
+	cmd := p.Command([]string{"auth", "status"}, loginEnv(home, native, false))
 	// A logged-out home exits 1 and still prints the JSON, so the answer is
 	// read from the output whatever the exit status.
 	out, runErr := cmd.Output()
@@ -118,7 +137,7 @@ func parseAuthStatus(out []byte, runErr error) (email string, loggedIn bool, err
 }
 
 // HasCredential reports whether the home is logged in. Cheap heuristic:
-// native homes always count; overlays count once a login marker exists.
+// native homes always count; overlays count once a login marker or a token exists.
 func HasCredential(home string, native bool) bool {
 	if native {
 		return true
@@ -129,7 +148,7 @@ func HasCredential(home string, native bool) bool {
 	if _, err := os.Stat(filepath.Join(home, ".credentials.json")); err == nil {
 		return true
 	}
-	return false
+	return HasToken(home)
 }
 
 // MarkLoggedIn records that an overlay home authenticated (macOS keeps the

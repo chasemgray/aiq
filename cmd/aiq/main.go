@@ -79,6 +79,7 @@ Pool:
   aiq account login <provider>/<name>      (re)authenticate the CLI for an account
     For Codex, add and login take --device-auth or --browser; with neither, an
     SSH session or a Linux machine with no display gets the device code.
+    For Claude, --token-stdin reads a token from "claude setup-token" instead.
   aiq account authorize claude/<name>      (re)mint the quota poll grant
   aiq account authorize codex/<name>       accept the account the home is logged in as
   aiq account poll [<provider>/<name>...]  poll now
@@ -186,6 +187,8 @@ type app struct {
 	// codexDeviceAuth overrides headless detection for `codex login`:
 	// nil detects, true forces --device-auth, false forces the browser.
 	codexDeviceAuth *bool
+	// claudeToken makes add and login read a token instead of a browser login.
+	claudeToken bool
 }
 
 func openApp() (*app, error) {

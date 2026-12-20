@@ -1328,6 +1328,30 @@ device code authorization to be enabled in its security settings first. If a
 login fails during `aiq account add`, the account is already saved, so retry
 with `aiq account login codex/<name>`.
 
+Where Claude Code's browser login does not work, such as a remote Linux machine,
+a Claude account can log in with a token instead. Run `claude setup-token` on a
+machine with a browser, then paste the token at the hidden prompt of:
+
+```bash
+aiq account add claude work --token-stdin       # or: aiq account login claude/work --token-stdin
+aiq account authorize claude/work               # quota poll grant, with its own link and code
+```
+
+To guard against terminals silently shortening a paste, aiq accepts up to 512
+bytes at the prompt. Pipe longer tokens in (at most 8 KiB including the newline).
+Never pass a token as an argument. aiq keeps it in the account's home, readable by your
+user only, on macOS too. It sets
+`CLAUDE_CODE_OAUTH_TOKEN` for that account's sessions only, so everything a session
+runs can read it. A nested aiq launch strips that token, even with
+`--inherit-auth-env` and even after rotation. A token does not say whose it is.
+aiq cannot warn if the token and poll grant belong to different accounts.
+aiq stops routing to the account one year after the token was added. Run
+`account login` with a new one before that.
+`aiq account login claude/work` without the flag goes back to the browser login and
+deletes the stored token, which stays valid: Anthropic documents no way to revoke
+one, so guard it like a password. Token sessions have no Remote Control and no
+claude.ai connectors.
+
 A definitive Codex authentication rejection from the periodic quota poll
 automatically removes that account from routing. `aiq account login codex/<name>`
 verifies the replacement login with a fresh poll and restores it when
@@ -1363,9 +1387,9 @@ aiq status [--json] [--refresh] [--explain] [--events N]
 aiq top                              live console view
 
 aiq account list
-aiq account add <provider> <name> [--device-auth|--browser]
+aiq account add <provider> <name> [--device-auth|--browser|--token-stdin]
                                      new overlay home + login (+ poll grant for Claude)
-aiq account login <provider>/<name> [--device-auth|--browser]
+aiq account login <provider>/<name> [--device-auth|--browser|--token-stdin]
                                      redo the CLI login
 aiq account authorize claude/<name>  redo the quota poll grant
 aiq account authorize codex/<name>   accept a new login as the account's identity
