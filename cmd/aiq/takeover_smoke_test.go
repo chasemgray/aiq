@@ -24,6 +24,12 @@ import (
 
 // Exercise a real CLI and supervisor with an invented provider on a private tmux server.
 func TestNamedTmuxTakeover(t *testing.T) {
+	t.Run("fresh", func(t *testing.T) { namedTmuxTakeover(t, false, true) })
+	t.Run("resume by default", func(t *testing.T) { namedTmuxTakeover(t, true, false) })
+	t.Run("resume with consent", func(t *testing.T) { namedTmuxTakeover(t, true, true) })
+}
+
+func namedTmuxTakeover(t *testing.T, resume, consent bool) {
 	root := t.TempDir()
 	aiq := filepath.Join(root, "aiq")
 	if out, err := testenv.GoCommand("build", "-buildvcs=false", "-o", aiq, ".").CombinedOutput(); err != nil {
@@ -57,10 +63,15 @@ func TestNamedTmuxTakeover(t *testing.T) {
 	t.Setenv("AIQ_DATA_DIR", t.TempDir())
 	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
 	t.Setenv("SMOKE_RECORD_DIR", root)
+	t.Setenv("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG", "")
+	if err := os.Unsetenv("CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"); err != nil {
+		t.Fatal(err)
+	}
 	fake := filepath.Join(root, "fake-claude")
 	// Mark entry only after the whole argument list is available to the test.
 	write(fake, `#!/bin/sh
 [ -n "$AIQ_LEASE" ] || exit 0
+printf '%s' "${CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG-unset}" > "$SMOKE_RECORD_DIR/$AIQ_ACCOUNT.dialog"
 printf '%s\n' "$@" > "$SMOKE_RECORD_DIR/$AIQ_ACCOUNT.tmp"
 mv "$SMOKE_RECORD_DIR/$AIQ_ACCOUNT.tmp" "$SMOKE_RECORD_DIR/$AIQ_ACCOUNT.args"
 exec sleep 90
@@ -71,6 +82,7 @@ exec sleep 90
 	cfg := config.Default()
 	cfg.Providers.Claude.Binary = fake
 	cfg.Long.Fallback = []string{"claude"}
+	cfg.Long.ClaudeAutoAccountSwitch = consent
 	cfg.Daemon.Listen = endpoint.Listener.Addr().String()
 	if err := config.Save(cfg); err != nil {
 		t.Fatal(err)
@@ -147,10 +159,32 @@ exec sleep 90
 		return state.Lease{}
 	}
 	first := await("alpha")
+	const session = "00000000-1111-4222-8333-000000000001"
+	if resume {
+		if err := st.SetLeaseSession(first.ID, session); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkTurn(first.ID, true, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	run(aiq, "mark", "claude/alpha", "exhausted", "--until", "+1h")
 	sup := &longrun.Supervisor{Pool: &pool.Pool{Cfg: cfg, St: st}, AiqBin: aiq, Logf: t.Logf}
 	sup.Tick()
 	second := await("beta")
+	if (second.SessionID == session) != resume {
+		t.Fatal("unexpected resume state for the successor")
+	}
+	for _, name := range []string{"alpha", "beta"} {
+		want := "unset"
+		if name == "beta" && resume && consent {
+			want = "1"
+		}
+		got, err := os.ReadFile(filepath.Join(root, name+".dialog"))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s: expected account dialog variable %q, got %q (%v)", name, want, got, err)
+		}
+	}
 	if first.Pane == "" || second.Pane != first.Pane || second.PID == first.PID || second.TakeoverOf != first.ID {
 		t.Fatal("the successor did not take over the original pane and lease")
 	}

@@ -253,7 +253,19 @@ func (a *app) autoLongFallback(provider string, f runFlags) string {
 	return strings.Join(order, ",")
 }
 
-func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, nativePlan bool) (state.Account, []string, error) {
+// Use the same policy and candidates to see whether preference changed the
+// winner. This keeps higher-priority rules (cost, floors, credits) intact.
+func describeAutoPick(pick selector.Ranked, policies map[string]selector.Policy, candidates []selector.Candidate, prefer []string) string {
+	if len(prefer) != 0 {
+		without := rankAuto(policies, candidates, nil)
+		if len(without) > 0 && without[0].ID != pick.ID {
+			return "preferred provider"
+		}
+	}
+	return describeRankedPick(pick)
+}
+
+func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, nativePlan bool) (state.Account, []string, string, error) {
 	now := time.Now()
 	policies := map[string]selector.Policy{}
 	var candidates []selector.Candidate
@@ -274,7 +286,7 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 		available++
 		cands, err := a.pool.Candidates(provider)
 		if err != nil {
-			return state.Account{}, notes, err
+			return state.Account{}, notes, "", err
 		}
 		registered += len(cands)
 		for _, c := range cands {
@@ -289,7 +301,7 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 		mf.modelScope = "" // the selected tier, not AIQ_MODEL_SCOPE, binds auto
 		mf, err = modelFlags(provider, mf)
 		if err != nil {
-			return state.Account{}, notes, err
+			return state.Account{}, notes, "", err
 		}
 		policyMode := mode
 		if policyMode == state.ModeLong {
@@ -303,13 +315,13 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 		policies[provider] = policy
 	}
 	if available == 0 && tierless > 0 {
-		return state.Account{}, notes, configErr("bad-flags", "no tier-%d model on %s", *f.modelTier, joinOr(allowed))
+		return state.Account{}, notes, "", configErr("bad-flags", "no tier-%d model on %s", *f.modelTier, joinOr(allowed))
 	}
 	if available == 0 {
-		return state.Account{}, notes, configErr("no-binary", "none of %s is available", joinOr(allowed))
+		return state.Account{}, notes, "", configErr("no-binary", "none of %s is available", joinOr(allowed))
 	}
 	if registered == 0 {
-		return state.Account{}, notes, configErr("no-accounts", "no accounts registered for available providers")
+		return state.Account{}, notes, "", configErr("no-accounts", "no accounts registered for available providers")
 	}
 	token := "pool-exhausted"
 	canWaitForQuota := false
@@ -317,17 +329,17 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 		if r.Eligible {
 			acc, err := a.st.GetAccount(r.ID)
 			if err != nil {
-				return state.Account{}, notes, err
+				return state.Account{}, notes, "", err
 			}
 			if nativePlan {
 				if a.pool.UnreadableLogin(acc, now) != "" {
 					loginProblems[acc.ID] = true
 					continue
 				}
-			} else {
-				a.st.TouchSelected(acc.ID, now.Unix())
+				return acc, notes, "", nil
 			}
-			return acc, notes, nil
+			a.st.TouchSelected(acc.ID, now.Unix())
+			return acc, notes, describeAutoPick(r, policies, candidates, a.cfg.Selection.Prefer), nil
 		}
 		if strings.HasPrefix(r.Reason, "at worker cap") {
 			token = "at-worker-cap"
@@ -338,10 +350,10 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 		notes = append(notes, fmt.Sprintf("Skipping %s — %s", r.ID, r.Reason))
 	}
 	if nativePlan && len(loginProblems) > 0 && !canWaitForQuota {
-		return state.Account{}, nil, configErr("login-unavailable", "no usable sign-in on %s", joinOr(allowed))
+		return state.Account{}, nil, "", configErr("login-unavailable", "no usable sign-in on %s", joinOr(allowed))
 	}
 	if nativePlan && len(candidates) > 0 && !canWaitForQuota {
-		return state.Account{}, nil, configErr("no-accounts", "no enabled accounts on %s", joinOr(allowed))
+		return state.Account{}, nil, "", configErr("no-accounts", "no enabled accounts on %s", joinOr(allowed))
 	}
-	return state.Account{}, notes, poolDry(token, "no eligible account on %s for model tier %d", joinOr(allowed), *f.modelTier)
+	return state.Account{}, notes, "", poolDry(token, "no eligible account on %s for model tier %d", joinOr(allowed), *f.modelTier)
 }

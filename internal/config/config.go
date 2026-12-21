@@ -59,6 +59,9 @@ type Provider struct {
 	// "auto" reads the default model from the provider's own settings; ""
 	// ignores scoped limits.
 	ModelScope string `toml:"model_scope"`
+	// Shim controls whether `aiq shim install` writes a PATH shim for this
+	// provider and whether `aiq doctor` checks it. Nil means true.
+	Shim *bool `toml:"shim,omitempty"`
 }
 
 // Launcher is a named program that starts a provider CLI in an environment
@@ -226,6 +229,9 @@ type Auto struct {
 
 // Long configures supervised long-running sessions (`aiq long`).
 type Long struct {
+	// ClaudeAutoAccountSwitch lets a Claude takeover continue its conversation
+	// on the next account without asking for confirmation.
+	ClaudeAutoAccountSwitch bool `toml:"claude_auto_account_switch"`
 	// DrainPct: when the account's tightest binding window has this much or
 	// less remaining, the session is asked to wrap up.
 	DrainPct float64 `toml:"drain_pct"`
@@ -559,6 +565,43 @@ func (c *Config) LastResortRank(provider string) int {
 		}
 	}
 	return 0
+}
+
+// ShimEnabled reports whether provider has a PATH shim enabled. Unset means true.
+func (c *Config) ShimEnabled(provider string) bool {
+	if c == nil {
+		return true
+	}
+	if p := c.Provider(provider); p.Shim != nil {
+		return *p.Shim
+	}
+	return true
+}
+
+// SetProviderShim records whether provider's PATH shim is enabled.
+func (c *Config) SetProviderShim(provider string, enabled bool) {
+	v := enabled
+	switch provider {
+	case "claude":
+		c.Providers.Claude.Shim = &v
+	case "codex":
+		c.Providers.Codex.Shim = &v
+	case "agy":
+		c.Providers.Agy.Shim = &v
+	case "copilot":
+		c.Providers.Copilot.Shim = &v
+	}
+}
+
+// ShimProviders returns the providers with PATH shims enabled, in canonical order.
+func (c *Config) ShimProviders() []string {
+	var out []string
+	for _, p := range Providers {
+		if c.ShimEnabled(p) {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 // LimitPatterns returns the configured patterns, or the defaults.

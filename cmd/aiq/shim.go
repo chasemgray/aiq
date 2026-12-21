@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
-	"github.com/orlenko/aiq/internal/config"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/orlenko/aiq/internal/config"
 	"github.com/orlenko/aiq/internal/paths"
 )
 
@@ -48,9 +50,62 @@ func writeLauncherShim(name, provider string) (string, error) {
 	return path, os.WriteFile(path, []byte(body), 0o755)
 }
 
+func parseShimInstallArgs(args []string) ([]string, bool, error) {
+	var providers []string
+	set := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		var val string
+		switch {
+		case arg == "--providers":
+			if i+1 >= len(args) {
+				return nil, false, fmt.Errorf("--providers requires a value (e.g. --providers claude)")
+			}
+			i++
+			val = args[i]
+		case strings.HasPrefix(arg, "--providers="):
+			val = strings.TrimPrefix(arg, "--providers=")
+		default:
+			return nil, false, fmt.Errorf("unknown flag %q; usage: aiq shim install [--providers %s]", arg, config.ProviderList(","))
+		}
+		parsed, err := config.ParseProviders(val)
+		if err != nil {
+			return nil, false, err
+		}
+		providers = parsed
+		set = true
+	}
+	return providers, set, nil
+}
+
+// Only modify files that aiq installed as provider shims.
+func checkProviderShim(path, name string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unexpected file type at %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	s := bufio.NewScanner(f)
+	managed := s.Scan() && s.Text() == "#!/bin/sh" && s.Scan() && strings.HasPrefix(s.Text(), "# AIQ_SHIM: routes "+name+" ")
+	f.Close()
+	if !managed {
+		return fmt.Errorf("refusing to modify an unrecognized file at %s", path)
+	}
+	return nil
+}
+
 func cmdShim(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: aiq shim install|uninstall|path")
+		return fmt.Errorf("usage: aiq shim install [--providers <list>]|uninstall|path")
 	}
 	dir := paths.ShimsDir()
 	switch args[0] {
@@ -61,6 +116,31 @@ func cmdShim(args []string) error {
 		if goos == "windows" {
 			return errShimsOnWindows
 		}
+		selected, hasFlag, err := parseShimInstallArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		cfg, err := config.Load()
+		if err != nil {
+			return err
+		}
+		for _, name := range config.Providers {
+			if err := checkProviderShim(filepath.Join(dir, name), name); err != nil {
+				return err
+			}
+		}
+		if hasFlag {
+			want := map[string]bool{}
+			for _, p := range selected {
+				want[p] = true
+			}
+			for _, name := range config.Providers {
+				cfg.SetProviderShim(name, want[name])
+			}
+			if err := config.Save(cfg); err != nil {
+				return err
+			}
+		}
 		self, err := os.Executable()
 		if err != nil {
 			return err
@@ -69,24 +149,35 @@ func cmdShim(args []string) error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
+		var enabled []string
 		for _, name := range config.Providers {
 			path := filepath.Join(dir, name)
+			if !cfg.ShimEnabled(name) {
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("remove disabled %s shim: %w", name, err)
+				}
+				continue
+			}
 			if err := os.WriteFile(path, []byte(fmt.Sprintf(shimScript, name, self)), 0o755); err != nil {
 				return err
 			}
+			if err := os.Chmod(path, 0o755); err != nil {
+				return err
+			}
+			enabled = append(enabled, name)
 		}
 		// Registered launchers get their shims back too, so `shim install`
 		// after an aiq upgrade regenerates every name.
-		if cfg, err := config.Load(); err == nil {
-			for lname, l := range cfg.Launchers {
-				if _, err := writeLauncherShim(lname, l.Provider); err != nil {
-					return err
-				}
+		for lname, l := range cfg.Launchers {
+			if _, err := writeLauncherShim(lname, l.Provider); err != nil {
+				return err
 			}
 		}
 		fmt.Printf("shims written to %s\n\n", dir)
 		fmt.Printf("Put them first on PATH (add to ~/.zshrc / ~/.bashrc):\n\n  export PATH=%q:$PATH\n\n", dir)
-		fmt.Printf("Every shell and every agent-spawned subprocess then routes %s through aiq.\n", config.ProviderList("/"))
+		if len(enabled) > 0 {
+			fmt.Printf("Every shell and every agent-spawned subprocess then routes %s through aiq.\n", strings.Join(enabled, "/"))
+		}
 		return nil
 	case "uninstall":
 		for _, name := range config.Providers {

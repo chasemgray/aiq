@@ -320,6 +320,21 @@ func TestAutoRankingPrefersConfiguredProvider(t *testing.T) {
 	if got := order(cands, prefer); got != "codex/slow claude/soon agy/main" {
 		t.Fatalf("with the preference: %s", got)
 	}
+	for _, tc := range []struct {
+		prefer   []string
+		decisive bool
+	}{
+		{nil, false},
+		{prefer, true},
+		{[]string{"claude"}, false},
+		{[]string{"agy", "codex"}, true},
+	} {
+		pick := rankAuto(policies, cands, tc.prefer)[0]
+		reason := describeAutoPick(pick, policies, cands, tc.prefer)
+		if (reason == "preferred provider") != tc.decisive {
+			t.Errorf("preference %v chose %s with reason %q", tc.prefer, pick.ID, reason)
+		}
+	}
 	// At the long drain floor the session would be moved straight off it.
 	cands[2].Windows = weekly(97, 6*24*time.Hour)
 	if got := order(cands, prefer); got != "claude/soon agy/main codex/slow" {

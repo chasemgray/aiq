@@ -86,7 +86,7 @@ func planNativeRoute(args []string) (nativeRoute, error) {
 			return nativeRoute{}, configErr("no-provider", "none of the client's providers is enabled for auto routing")
 		}
 	}
-	account, _, err := a.selectAutoAccount(state.ModeInteractive, flags, excluded, true)
+	account, _, _, err := a.selectAutoAccount(state.ModeInteractive, flags, excluded, true)
 	if err != nil {
 		return nativeRoute{}, err
 	}

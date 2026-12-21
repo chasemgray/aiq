@@ -146,6 +146,7 @@ func CostOrder(rs []Ranked) func(Ranked) float64 {
 }
 
 type Result struct {
+	Pinned bool // the sticky branch kept the workspace affinity
 	ID     string
 	Notes  []string
 	Ranked []Ranked
@@ -571,6 +572,7 @@ func Select(p Policy, cands []Candidate) (Result, error) {
 			}
 			if healthy && !creditReady {
 				res.ID = p.AffinityID
+				res.Pinned = true
 				return res, nil
 			}
 			if creditReady {

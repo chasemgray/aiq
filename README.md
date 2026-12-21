@@ -166,9 +166,19 @@ after the workspace:
   successors receive `--name`; fresh Codex successors start from a named,
   empty thread, so the handoff prompt does not become the thread's title.
   Ordinary same-provider resumes keep their existing name.
+- **Claude account confirmation.** Claude Code can ask before sharing a
+  conversation with another account or organization. If every Claude account
+  in your pool may receive that history, set `claude_auto_account_switch = true`
+  under `[long]`. The default is off. On a Claude-to-Claude takeover that
+  resumes the same session, aiq sets
+  [`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`](https://github.com/anthropics/claude-code/issues/113656#issuecomment-7392075845)
+  unless the launch environment already sets it. This requires Claude Code
+  2.1.339 or newer. The variable applies for the lifetime of the successor
+  and can be inherited by its subprocesses. Nested aiq launches clear the
+  value aiq added. Manual resumes and fresh starts get no automatic opt-in.
 - **Takeover in place.** The daemon `respawn-pane`s the same tmux pane with
-  the successor, copies the project's trust entry between Claude accounts so
-  no dialog blocks the restart, and nudges the successor with a first prompt.
+  the successor, copies the project's trust entry between Claude accounts,
+  and nudges the successor with a first prompt.
   An idle session whose successor resumes the same transcript moves without
   waiting for a wrap-up turn, and so does one with no conversation yet. One
   whose successor would start fresh (another provider) stays until you next
@@ -1601,6 +1611,7 @@ listen = "127.0.0.1:7379"       # 127.0.0.1 or [::1] only; see below
 providers = ["claude", "codex"]  # pools auto may pick; empty = every provider
 
 [long]
+claude_auto_account_switch = false # allow a resumed Claude takeover to share history without asking
 drain_pct = 4.0                 # ask for a handoff note at this much remaining
 fallback = ["codex", "claude", "agy"]  # takeover order after the session's own provider
 check_interval_seconds = 30

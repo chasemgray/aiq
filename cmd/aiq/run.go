@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/term"
+
 	"github.com/orlenko/aiq/internal/config"
 	"github.com/orlenko/aiq/internal/daemon"
 	"github.com/orlenko/aiq/internal/herdr"
@@ -354,9 +356,10 @@ func cmdRun(provider string, args []string) error {
 		attempts++
 		var acc state.Account
 		var notes []string
+		var pickReason string
 		var err error
 		if auto {
-			acc, notes, err = a.selectAutoAccount(mode, f, tried, false)
+			acc, notes, pickReason, err = a.selectAutoAccount(mode, f, tried, false)
 			if err == nil {
 				provider = acc.Provider
 				f.rest = request.args(provider)
@@ -366,7 +369,7 @@ func cmdRun(provider string, args []string) error {
 				f, err = modelFlags(provider, f)
 			}
 		} else {
-			acc, notes, err = a.selectAccount(provider, mode, f, workspace, tried)
+			acc, notes, pickReason, err = a.selectAccount(provider, mode, f, workspace, tried)
 		}
 		// A worker asked to wait keeps polling for a slot until the deadline,
 		// but only when the cause is the worker cap: an exhausted pool does
@@ -386,8 +389,13 @@ func cmdRun(provider string, args []string) error {
 		// Workers run inside agent orchestrations; their stderr is only
 		// worth a line when something went wrong.
 		if mode == state.ModeInteractive || err != nil {
+			styled := stderrStyled()
 			for _, n := range notes {
-				fmt.Fprintln(os.Stderr, "aiq:", n)
+				if styled {
+					fmt.Fprintf(os.Stderr, "\x1b[2maiq  %s\x1b[0m\n", n)
+				} else {
+					fmt.Fprintln(os.Stderr, "aiq:", n)
+				}
 			}
 		}
 		if err != nil {
@@ -434,12 +442,8 @@ func cmdRun(provider string, args []string) error {
 			// An explicit numeric flag takes precedence over inherited effort.
 			env = proc.SanitizeEnv(env, "CLAUDE_CODE_EFFORT_LEVEL")
 		}
-		summary := a.usageSummary(provider, acc.ID)
-		if summary != "" {
-			summary = " — " + summary
-		}
 		if auto || mode != state.ModeWorker || attempts > 1 {
-			fmt.Fprintf(os.Stderr, "aiq: using %s%s\n", acc.ID, summary)
+			fmt.Fprintln(os.Stderr, a.launchBanner(acc, pickReason, f.launchScope(a.pool.ModelScope(provider)), time.Now(), mode != state.ModeWorker && term.IsTerminal(int(os.Stderr.Fd())), stderrStyled()))
 		}
 		if mode == state.ModeLong && f.takeover == 0 {
 			if w := a.floorWarning(provider, acc.ID, time.Now()); w != "" {
@@ -527,6 +531,9 @@ func cmdRun(provider string, args []string) error {
 
 		if mode == state.ModeLong {
 			env = append(env, "AIQ_LONG=1", "AIQ_LEASE="+strconv.FormatInt(leaseID, 10))
+			if a.cfg.Long.ClaudeAutoAccountSwitch && f.resumesClaudeTakeover(provider) {
+				env = proc.WithClaudeAccountSwitch(env)
+			}
 			if native {
 				generation, _ := strconv.ParseUint(os.Getenv("AIQ_TERMINAL_GENERATION"), 10, 64)
 				if err := herdr.Register(lease.Pane, generation, leaseID, launchID, f.fallback); err != nil {
@@ -594,6 +601,13 @@ func refusalToken(err error) string {
 		return ee.token
 	}
 	return ""
+}
+
+// A fresh fallback still names the predecessor, and a manual resume still
+// names a session. Only a supervised resume of that predecessor needs consent.
+func (f runFlags) resumesClaudeTakeover(provider string) bool {
+	return provider == "claude" && f.long && f.takeover > 0 && f.account != "" &&
+		f.resumeSession != "" && f.predecessor == "claude:"+f.resumeSession
 }
 
 // predecessorOf is the session a long takeover continues, as --predecessor
@@ -791,17 +805,17 @@ func (a *app) limitPatterns() []*regexp.Regexp {
 }
 
 // selectAccount applies the policy for one launch attempt.
-func (a *app) selectAccount(provider, mode string, f runFlags, workspace string, tried map[string]bool) (state.Account, []string, error) {
+func (a *app) selectAccount(provider, mode string, f runFlags, workspace string, tried map[string]bool) (state.Account, []string, string, error) {
 	affinity, err := a.st.GetAffinity(provider, workspace)
 	if err != nil {
-		return state.Account{}, nil, err
+		return state.Account{}, nil, "", err
 	}
 	cands, err := a.pool.Candidates(provider)
 	if err != nil {
-		return state.Account{}, nil, err
+		return state.Account{}, nil, "", err
 	}
 	if len(cands) == 0 {
-		return state.Account{}, nil, configErr("no-accounts", "no %s accounts registered — run: aiq account add %s <name>", provider, provider)
+		return state.Account{}, nil, "", configErr("no-accounts", "no %s accounts registered — run: aiq account add %s <name>", provider, provider)
 	}
 	var filtered []selector.Candidate
 	for _, c := range cands {
@@ -811,7 +825,7 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 		filtered = append(filtered, c)
 	}
 	if len(filtered) == 0 {
-		return state.Account{}, nil, poolDry("pool-exhausted", "every %s account was tried and rejected", provider)
+		return state.Account{}, nil, "", poolDry("pool-exhausted", "every %s account was tried and rejected", provider)
 	}
 	policyMode := mode
 	if policyMode == state.ModeLong {
@@ -821,16 +835,7 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 	if mode == state.ModeLong {
 		pol.FloorPct = a.cfg.Long.DrainPct
 	}
-	switch {
-	case f.modelTier != nil:
-		// The tier names the model, so its scope replaces the one the
-		// provider's default model implies, even when it has none.
-		pol.ModelScope = f.modelScope
-	case strings.EqualFold(f.modelScope, "none"):
-		pol.ModelScope = ""
-	case f.modelScope != "":
-		pol.ModelScope = f.modelScope
-	}
+	pol.ModelScope = f.launchScope(pol.ModelScope)
 	pol.AffinityID = affinity
 	if f.account != "" && len(tried) == 0 {
 		// --account takes a bare name, and an id (claude/claude3) too, so a
@@ -838,7 +843,7 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 		pol.ForceID = state.AccountID(provider, f.account)
 		if p, name, ok := strings.Cut(f.account, "/"); ok {
 			if p != provider {
-				return state.Account{}, nil, configErr("account-not-found", "account %s is a %s account, not %s", f.account, p, provider)
+				return state.Account{}, nil, "", configErr("account-not-found", "account %s is a %s account, not %s", f.account, p, provider)
 			}
 			pol.ForceID = state.AccountID(provider, name)
 		}
@@ -849,7 +854,7 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 	res, err := selector.Select(pol, filtered)
 	if err != nil {
 		if f.account != "" {
-			return state.Account{}, res.Notes, configErr("account-not-found", "%v", err)
+			return state.Account{}, res.Notes, "", configErr("account-not-found", "%v", err)
 		}
 		// Only the cap is worth waiting for; everything else is exhaustion.
 		token := "pool-exhausted"
@@ -859,18 +864,18 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 				break
 			}
 		}
-		return state.Account{}, res.Notes, poolDry(token, "%v", err)
+		return state.Account{}, res.Notes, "", poolDry(token, "%v", err)
 	}
 	acc, err := a.st.GetAccount(res.ID)
 	if err != nil {
-		return state.Account{}, res.Notes, err
+		return state.Account{}, res.Notes, "", err
 	}
 	now := time.Now()
 	a.st.TouchSelected(acc.ID, now.Unix())
 	if mode != state.ModeWorker {
 		a.st.SetAffinity(provider, workspace, acc.ID, now)
 	}
-	return acc, res.Notes, nil
+	return acc, res.Notes, describePick(pol, res), nil
 }
 
 // prepareHome syncs the overlay for non-native accounts.
@@ -968,34 +973,171 @@ func (a *app) floorWarning(provider, accountID string, now time.Time) string {
 	return ""
 }
 
-// usageSummary renders "5h 31%, weekly 48%, fable 52%" from stored windows:
-// the plan-wide windows plus any binding model-scoped cap.
-func (a *app) usageSummary(provider, accountID string) string {
-	ws, err := a.st.ListWindows(accountID)
-	if err != nil {
+func (f runFlags) launchScope(defaultScope string) string {
+	switch {
+	case f.modelTier != nil:
+		// The tier names the model, so its scope replaces the one the
+		// provider's default model implies, even when it has none.
+		return f.modelScope
+	case strings.EqualFold(f.modelScope, "none"):
+		return ""
+	case f.modelScope != "":
+		return f.modelScope
+	}
+	return defaultScope
+}
+
+func stderrStyled() bool {
+	return os.Getenv("NO_COLOR") == "" && term.IsTerminal(int(os.Stderr.Fd()))
+}
+
+func describePick(pol selector.Policy, res selector.Result) string {
+	if pol.ForceID != "" {
+		return "--account"
+	}
+	for _, r := range res.Ranked {
+		if r.ID == res.ID {
+			if r.ResetCreditReady {
+				return "draining for reset credit"
+			}
+			if res.Pinned {
+				return "workspace pinned"
+			}
+			return describeRankedPick(r)
+		}
+	}
+	return ""
+}
+
+func describeRankedPick(r selector.Ranked) string {
+	switch {
+	case r.ResetCreditReady:
+		return "draining for reset credit"
+	case r.Rung == selector.RungExtra:
+		return "extra usage"
+	case r.Rung > selector.RungExtra:
+		return "last-resort provider"
+	case r.Score > 0:
+		return fmt.Sprintf("perishability score %.1f", r.Score)
+	}
+	return ""
+}
+
+func formatResetShort(resetsAt int64, now time.Time) string {
+	if resetsAt <= 0 || resetsAt <= now.Unix() {
 		return ""
 	}
-	scope := strings.ToLower(a.pool.ModelScope(provider))
-	var parts []string
+	t := time.Unix(resetsAt, 0)
+	d := t.Sub(now)
+	switch {
+	case d < time.Hour:
+		m := int(d.Round(time.Minute) / time.Minute)
+		if m < 1 {
+			m = 1
+		}
+		return fmt.Sprintf("in %dm", m)
+	case d < 24*time.Hour:
+		return fmt.Sprintf("in %dh", int(d.Round(time.Hour)/time.Hour))
+	default:
+		return t.Local().Format("Mon 15:04")
+	}
+}
+
+func (a *app) launchBanner(acc state.Account, reason, scope string, now time.Time, showLabel, styled bool) string {
+	// Redirected stderr and worker output can end up in logs.
+	label := ""
+	if showLabel {
+		label = a.cfg.Display.Labels[acc.ID]
+		if label == "" {
+			label = acc.Identity
+		}
+	}
+	ws, _ := a.st.ListWindows(acc.ID)
+	scope = strings.ToLower(scope)
+	var binding []state.Window
 	spent := false
 	for _, w := range ws {
-		if w.UsedPct < 0 || (w.Kind != state.KindShort && w.Kind != state.KindWeekly) {
+		if w.UsedPct < 0 || (w.ResetsAt > 0 && w.ResetsAt <= now.Unix()) || (w.Kind != state.KindShort && w.Kind != state.KindWeekly) {
 			continue
 		}
 		if w.Scope != "" && (scope == "" || !strings.Contains(strings.ToLower(w.Scope), scope)) {
 			continue
 		}
-		label := strings.ToLower(w.Label)
-		if label == "session" {
-			label = "5h"
-		}
-		parts = append(parts, fmt.Sprintf("%s %.0f%%", label, w.UsedPct))
+		binding = append(binding, w)
 		spent = spent || w.UsedPct >= 100 || w.Severity == "critical"
 	}
-	if u, ok, _ := a.st.GetUsage(accountID); ok && spent && a.cfg.Selection.ExtraUsage {
-		if ok, _ := u.Extra.Spendable(time.Now()); ok {
-			parts = append(parts, "on extra usage, "+u.Extra.Money(u.Extra.BalanceMinor)+" prepaid left")
+	extra := ""
+	if u, ok, _ := a.st.GetUsage(acc.ID); ok && spent && a.cfg.Selection.ExtraUsage {
+		if ok, _ := u.Extra.Spendable(now); ok {
+			extra = "extra usage, " + u.Extra.Money(u.Extra.BalanceMinor) + " prepaid left"
 		}
 	}
-	return strings.Join(parts, ", ")
+	return formatLaunchBanner(acc, label, reason, binding, extra, now, styled)
+}
+
+func formatLaunchBanner(acc state.Account, label, reason string, ws []state.Window, extra string, now time.Time, styled bool) string {
+	dim := func(s string) string {
+		if !styled || s == "" {
+			return s
+		}
+		return "\x1b[2m" + s + "\x1b[0m"
+	}
+	sep := " · "
+	if styled {
+		sep = " \x1b[2m·\x1b[0m "
+	}
+
+	var b strings.Builder
+	if styled {
+		b.WriteString("\x1b[1;36maiq\x1b[0m  \x1b[1m")
+		b.WriteString(acc.ID)
+		b.WriteString("\x1b[0m")
+	} else {
+		b.WriteString("aiq  ")
+		b.WriteString(acc.ID)
+	}
+	if label != "" && !strings.EqualFold(label, acc.Name) {
+		b.WriteString(" ")
+		b.WriteString(dim("(" + label + ")"))
+	}
+
+	var winParts []string
+	for _, w := range ws {
+		name := strings.ToLower(w.Label)
+		if name == "session" {
+			name = "5h"
+		}
+		pct := fmt.Sprintf("%.0f%%", w.UsedPct)
+		if styled {
+			color := "\x1b[32m"
+			switch {
+			case w.UsedPct >= 95:
+				color = "\x1b[31m"
+			case w.UsedPct >= 70:
+				color = "\x1b[33m"
+			}
+			pct = color + pct + "\x1b[0m"
+		}
+		part := name + " " + pct
+		if r := formatResetShort(w.ResetsAt, now); r != "" {
+			part += " " + dim("("+r+")")
+		}
+		winParts = append(winParts, part)
+	}
+	if extra != "" {
+		winParts = append(winParts, extra)
+	}
+	if len(winParts) > 0 {
+		b.WriteString(sep)
+		b.WriteString(strings.Join(winParts, ", "))
+	}
+	if reason != "" {
+		b.WriteString(sep)
+		if styled && reason == "draining for reset credit" {
+			b.WriteString("\x1b[36m" + reason + "\x1b[0m")
+		} else {
+			b.WriteString(dim(reason))
+		}
+	}
+	return b.String()
 }

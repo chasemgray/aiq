@@ -10,7 +10,23 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/orlenko/aiq/internal/proc"
 )
+
+func TestChildEnvDropsOnlyInjectedClaudeConsent(t *testing.T) {
+	const setting = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1"
+	for _, explicit := range []bool{false, true} {
+		env := proc.WithClaudeAccountSwitch(nil)
+		if explicit {
+			env = []string{setting}
+		}
+		got := strings.Join(ChildEnv(env, "herdr:fixture", 3), "\n")
+		if strings.Contains(got, setting) != explicit || strings.Contains(got, "AIQ_CLAUDE_ACCOUNT_SWITCH=") {
+			t.Fatalf("unexpected Claude consent in Herdr child (explicit=%t)", explicit)
+		}
+	}
+}
 
 func TestPersistentCoreEnvironmentCannotBypassRouting(t *testing.T) {
 	env := ChildEnv([]string{"HOME=/invented/home", "PATH=/invented/bin", "AIQ_DATA_DIR=/invented/data", "AIQ_CONFIG=/invented/config",
