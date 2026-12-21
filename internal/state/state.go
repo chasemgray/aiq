@@ -620,10 +620,10 @@ func insertWindows(tx *sql.Tx, accountID, source string, ws []Window) error {
 	return nil
 }
 
-// AdoptGrant replaces the previous grant's telemetry with the first poll of
-// the new identity. Keep the CLI login, its cooldown and unrelated account
-// edits made while the browser was open.
-func (s *Store) AdoptGrant(acc Account, identity, source string, ws []Window, u Usage) error {
+// SaveClaudePoll commits identity and quota together. A delayed poll must
+// not overwrite the quota of a different grant or a replacement account.
+// Keep the CLI login, its cooldown and unrelated account edits.
+func (s *Store) SaveClaudePoll(acc Account, identity, source string, ws []Window, u Usage) error {
 	var extra any
 	if u.Extra != nil {
 		data, err := json.Marshal(u.Extra)
@@ -637,14 +637,18 @@ func (s *Store) AdoptGrant(acc Account, identity, source string, ws []Window, u 
 		return err
 	}
 	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE accounts SET identity = ? WHERE id = ? AND provider = 'claude' AND home = ? AND COALESCE(identity,'') IN (?,?)`, identity, acc.ID, acc.Home, acc.Identity, identity)
+	res, err := tx.Exec(`UPDATE accounts SET identity = ? WHERE id = ? AND provider = 'claude' AND home = ? AND native = ? AND COALESCE(identity,'') = ?`, identity, acc.ID, acc.Home, boolInt(acc.Native), acc.Identity)
 	if err != nil {
 		return err
 	}
 	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return fmt.Errorf("account changed during authorization; check the login and grant again")
+		return fmt.Errorf("account changed during Claude poll; check the login and grant again")
 	}
-	if _, err := tx.Exec(`DELETE FROM windows WHERE account_id = ?`, acc.ID); err != nil {
+	// Keep live status-line windows only for the same identity. The API
+	// omits the five-hour window when none is running.
+	same := strings.EqualFold(acc.Identity, identity)
+	if _, err := tx.Exec(`DELETE FROM windows WHERE account_id = ? AND
+		(NOT ? OR COALESCE(source,'') <> 'statusline' OR (resets_at > 0 AND resets_at <= ?))`, acc.ID, same, u.ObservedAt); err != nil {
 		return err
 	}
 	if err := insertWindows(tx, acc.ID, source, ws); err != nil {

@@ -536,13 +536,13 @@ func (a *app) planAccountFix(f *doctorFix, acc state.Account, need accountNeeds)
 		// accountAuthorize would have: the pool skips a disabled account,
 		// and its poll would take the grant's identity without a warning.
 		if grantUnproven {
-			u, err := claude.Poll(claude.GrantPath(acc.Home), time.Now())
-			if err != nil {
-				return fmt.Errorf("the saved grant does not poll: %w", err)
-			}
-			cur, err := a.st.GetAccount(acc.ID)
+			cur, err := a.grantRetryAccount(acc)
 			if err != nil {
 				return err
+			}
+			u, err := claude.Poll(claude.GrantPath(cur.Home), time.Now())
+			if err != nil {
+				return fmt.Errorf("the saved grant does not poll: %w", err)
 			}
 			if err := a.adoptGrantIdentity(cur, u); err != nil {
 				return err
@@ -554,6 +554,18 @@ func (a *app) planAccountFix(f *doctorFix, acc state.Account, need accountNeeds)
 		}
 		return a.pollAndReport(acc.ID)
 	}
+}
+
+// A doctor retry must prove the grant in the original account home.
+func (a *app) grantRetryAccount(acc state.Account) (state.Account, error) {
+	cur, err := a.st.GetAccount(acc.ID)
+	if err != nil {
+		return state.Account{}, err
+	}
+	if cur.Home != acc.Home || cur.Provider != acc.Provider || cur.Native != acc.Native {
+		return state.Account{}, fmt.Errorf("account changed during authorization; run aiq doctor again")
+	}
+	return cur, nil
 }
 
 // doctorDaemonInstall (re)installs the service and waits for it to answer,
