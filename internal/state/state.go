@@ -620,6 +620,9 @@ func insertWindows(tx *sql.Tx, accountID, source string, ws []Window) error {
 	return nil
 }
 
+// ErrClaudePollChanged means the account no longer matches the poll snapshot.
+var ErrClaudePollChanged = errors.New("account changed during Claude poll; check the login and grant again")
+
 // SaveClaudePoll commits identity and quota together. A delayed poll must
 // not overwrite the quota of a different grant or a replacement account.
 // Keep the CLI login, its cooldown and unrelated account edits.
@@ -641,8 +644,10 @@ func (s *Store) SaveClaudePoll(acc Account, identity, source string, ws []Window
 	if err != nil {
 		return err
 	}
-	if n, err := res.RowsAffected(); err != nil || n != 1 {
-		return fmt.Errorf("account changed during Claude poll; check the login and grant again")
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrClaudePollChanged
 	}
 	// Keep live status-line windows only for the same identity. The API
 	// omits the five-hour window when none is running.

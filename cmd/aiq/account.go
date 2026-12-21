@@ -764,6 +764,17 @@ func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) error {
 				Plan: u.Plan, ResetCredits: u.ResetCredits, ResetCreditExpiry: u.ResetCreditExpiry,
 				ResetCreditID: u.ResetCreditID, Extra: u.Extra, ObservedAt: time.Now().Unix(),
 			})
+			if errors.Is(err, state.ErrClaudePollChanged) {
+				// The daemon can poll the new grant first. Keep its quota if
+				// it already adopted this identity in the original home.
+				cur, readErr := a.grantRetryAccount(acc)
+				if readErr != nil {
+					return readErr
+				}
+				if strings.EqualFold(cur.Identity, u.Identity) {
+					err = nil
+				}
+			}
 			if err != nil {
 				return err
 			}

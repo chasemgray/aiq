@@ -307,6 +307,66 @@ func TestChangedGrantReplacesOnlyMatchingAccountQuota(t *testing.T) {
 	}
 }
 
+func TestGrantAuthorizationAfterDaemonPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name, identity        string
+		moved, native, accept bool
+	}{
+		{name: "same grant", identity: "new@example.org", accept: true},
+		{name: "same grant different case", identity: "NEW@example.org", accept: true},
+		{name: "another grant", identity: "other@example.org"},
+		{name: "replacement home", identity: "new@example.org", moved: true},
+		{name: "changed native mode", identity: "new@example.org", native: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AIQ_DATA_DIR", t.TempDir())
+			a, err := openApp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			acc := state.Account{ID: "claude/test", Provider: "claude", Name: "test", Home: t.TempDir(), Identity: "old@example.org"}
+			dup := state.Account{ID: "claude/dup", Provider: "claude", Name: "dup", Home: t.TempDir(), Identity: "new@example.org"}
+			for _, account := range []state.Account{acc, dup} {
+				if err := a.st.AddAccount(account); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Authorization still holds acc while the daemon commits first.
+			current := acc
+			if tc.moved {
+				current.Home = t.TempDir()
+			}
+			current.Native = tc.native
+			if err := a.st.UpdateAccount(current); err != nil {
+				t.Fatal(err)
+			}
+			windows := []state.Window{{Key: "short", Kind: state.KindShort, UsedPct: 100}}
+			if err := a.st.SaveClaudePoll(current, tc.identity, "aiq", windows, state.Usage{ResetCredits: 2}); err != nil {
+				t.Fatal(err)
+			}
+			warning := captureStderr(t, func() {
+				err = a.adoptGrantIdentity(acc, &claude.Usage{Identity: dup.Identity})
+			})
+			if (err == nil) != tc.accept || strings.Contains(warning, "aiq account authorize claude/test") != tc.accept {
+				t.Fatalf("authorization result %v, duplicate warning %q", err, warning)
+			}
+			got, err := a.st.GetAccount(acc.ID)
+			if err != nil || got.Identity != tc.identity || got.Home != current.Home || got.Native != current.Native {
+				t.Fatal("changed account", err)
+			}
+			ws, err := a.st.ListWindows(acc.ID)
+			if err != nil || len(ws) != 1 || ws[0].UsedPct != 100 {
+				t.Fatal("changed daemon windows", err)
+			}
+			u, ok, err := a.st.GetUsage(acc.ID)
+			if err != nil || !ok || u.ResetCredits != 2 {
+				t.Fatal("changed daemon credits", err)
+			}
+		})
+	}
+}
+
 func TestGrantRetryUsesOriginalHome(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
