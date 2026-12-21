@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -175,5 +176,25 @@ func TestShimInstallLeavesUnmanagedFilesAlone(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestShimInstallReportsRemovalFailure(t *testing.T) {
+	if goos == "windows" || os.Geteuid() == 0 {
+		t.Skip("requires ordinary Unix permissions")
+	}
+	root := t.TempDir()
+	t.Setenv("AIQ_DATA_DIR", root)
+	t.Setenv("AIQ_CONFIG", filepath.Join(root, "config.toml"))
+	if err := cmdShim([]string{"install"}); err != nil {
+		t.Fatal(err)
+	}
+	dir := paths.ShimsDir()
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0700)
+	if err := cmdShim([]string{"install", "--providers", "claude"}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected removal permission error, got %v", err)
 	}
 }
