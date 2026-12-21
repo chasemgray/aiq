@@ -599,6 +599,14 @@ func (s *Store) ReplaceWindows(accountID, source string, ws []Window) error {
 		tx.Rollback()
 		return err
 	}
+	if err := insertWindows(tx, accountID, source, ws); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertWindows(tx *sql.Tx, accountID, source string, ws []Window) error {
 	for _, w := range ws {
 		w.AccountID = accountID
 		w.Source = source
@@ -606,9 +614,59 @@ func (s *Store) ReplaceWindows(accountID, source string, ws []Window) error {
 			`INSERT OR REPLACE INTO windows (account_id, key, label, kind, scope, used_pct, resets_at, window_seconds, severity, source, observed_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			w.AccountID, w.Key, w.Label, w.Kind, w.Scope, w.UsedPct, w.ResetsAt, w.WindowSeconds, w.Severity, w.Source, w.ObservedAt); err != nil {
-			tx.Rollback()
 			return err
 		}
+	}
+	return nil
+}
+
+// ErrClaudePollChanged means the account no longer matches the poll snapshot.
+var ErrClaudePollChanged = errors.New("account changed during Claude poll; check the login and grant again")
+
+// SaveClaudePoll commits identity and quota together. A delayed poll must
+// not overwrite the quota of a different grant or a replacement account.
+// Keep the CLI login, its cooldown and unrelated account edits.
+func (s *Store) SaveClaudePoll(acc Account, identity, source string, ws []Window, u Usage) error {
+	var extra any
+	if u.Extra != nil {
+		data, err := json.Marshal(u.Extra)
+		if err != nil {
+			return err
+		}
+		extra = string(data)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE accounts SET identity = ? WHERE id = ? AND provider = 'claude' AND home = ? AND native = ? AND COALESCE(identity,'') = ?`, identity, acc.ID, acc.Home, boolInt(acc.Native), acc.Identity)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrClaudePollChanged
+	}
+	// Keep live status-line windows only for the same identity. The API
+	// omits the five-hour window when none is running.
+	same := strings.EqualFold(acc.Identity, identity)
+	if _, err := tx.Exec(`DELETE FROM windows WHERE account_id = ? AND
+		(NOT ? OR COALESCE(source,'') <> 'statusline' OR (resets_at > 0 AND resets_at <= ?))`, acc.ID, same, u.ObservedAt); err != nil {
+		return err
+	}
+	if err := insertWindows(tx, acc.ID, source, ws); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO usage(account_id,plan,reset_credits,reset_credit_expires_at,reset_credit_id,extra_usage,poll_error,observed_at)
+		VALUES (?,?,?,?,?,?,'',?)
+		ON CONFLICT(account_id) DO UPDATE SET plan=excluded.plan, reset_credits=excluded.reset_credits,
+		reset_credit_expires_at=excluded.reset_credit_expires_at, reset_credit_id=excluded.reset_credit_id,
+		extra_usage=excluded.extra_usage, poll_error='', observed_at=excluded.observed_at`,
+		acc.ID, u.Plan, u.ResetCredits, u.ResetCreditExpiry, u.ResetCreditID, extra, u.ObservedAt)
+	if err != nil {
+		return err
 	}
 	return tx.Commit()
 }

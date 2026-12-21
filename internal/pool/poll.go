@@ -144,27 +144,23 @@ func (p *Pool) pollOne(a state.Account, timeout time.Duration) error {
 // refused a reply that is not usage data, so one with no window in it means
 // none is running.
 func (p *Pool) saveClaudeUsage(a state.Account, u *claude.Usage, now time.Time) error {
-	if err := p.St.ReplaceWindows(a.ID, SourceAIQ, u.Windows); err != nil {
-		return err
+	identity := firstNonEmpty(u.Identity, a.Identity)
+	if strings.EqualFold(identity, a.Identity) {
+		prev, _, err := p.St.GetUsage(a.ID)
+		if err != nil {
+			return err
+		}
+		u.Plan = firstNonEmpty(u.Plan, prev.Plan)
+		// Only the same grant can reuse a previous balance after a failed
+		// balance read. Keep the timestamp so stale balances age out.
+		if e := u.Extra; e != nil && e.Enabled && e.BalanceAt == 0 && prev.Extra != nil {
+			e.BalanceMinor, e.AutoReload, e.BalanceAt = prev.Extra.BalanceMinor, prev.Extra.AutoReload, prev.Extra.BalanceAt
+		}
 	}
-	p.St.PruneWindowSources(a.ID, SourceAIQ, "statusline")
-	// The usage API leaves the five-hour window out while none is running,
-	// so the status line's last one would stay for as long as the account
-	// is idle. Once its reset time has passed it describes nothing.
-	p.St.DeleteRolledWindows(a.ID, "statusline", now.Unix())
-	prev, _, _ := p.St.GetUsage(a.ID)
-	p.St.SetUsageMeta(a.ID, firstNonEmpty(u.Plan, prev.Plan), u.ResetCredits, "", now)
-	p.St.SetResetCreditDetail(a.ID, u.ResetCreditExpiry, u.ResetCreditID)
-	// A failed balance read keeps the last balance and auto-reload
-	// reading together, with their own timestamp, so they age out of
-	// Spendable instead of passing for fresh. A missing extra_usage
-	// block clears the record.
-	if e := u.Extra; e != nil && e.Enabled && e.BalanceAt == 0 && prev.Extra != nil {
-		e.BalanceMinor, e.AutoReload, e.BalanceAt = prev.Extra.BalanceMinor, prev.Extra.AutoReload, prev.Extra.BalanceAt
-	}
-	p.St.SetExtraUsage(a.ID, u.Extra)
-	p.updateIdentity(a, u.Identity)
-	return nil
+	return p.St.SaveClaudePoll(a, identity, SourceAIQ, u.Windows, state.Usage{
+		Plan: u.Plan, ResetCredits: u.ResetCredits, ResetCreditExpiry: u.ResetCreditExpiry,
+		ResetCreditID: u.ResetCreditID, Extra: u.Extra, ObservedAt: now.Unix(),
+	})
 }
 
 // ProbeClaudeLogin records whether Claude Code is logged in in the account
