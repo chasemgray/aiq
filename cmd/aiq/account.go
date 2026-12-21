@@ -754,7 +754,7 @@ func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) error {
 				id, usage.CLIIdentity, u.Identity, shellQuote(id), shellQuote(id))
 		}
 		if !strings.EqualFold(acc.Identity, u.Identity) {
-			err := a.st.AdoptGrant(acc, u.Identity, pool.SourceAIQ, u.Windows, state.Usage{
+			err := a.st.SaveClaudePoll(acc, u.Identity, pool.SourceAIQ, u.Windows, state.Usage{
 				Plan: u.Plan, ResetCredits: u.ResetCredits, ResetCreditExpiry: u.ResetCreditExpiry,
 				ResetCreditID: u.ResetCreditID, Extra: u.Extra, ObservedAt: time.Now().Unix(),
 			})

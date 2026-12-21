@@ -306,3 +306,33 @@ func TestChangedGrantReplacesOnlyMatchingAccountQuota(t *testing.T) {
 		})
 	}
 }
+
+func TestGrantRetryUsesOriginalHome(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		moved, native bool
+	}{
+		{name: "unchanged"}, {name: "replaced home", moved: true}, {name: "native changed", native: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AIQ_DATA_DIR", t.TempDir())
+			a, err := openApp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			acc := state.Account{ID: "claude/retry", Provider: "claude", Name: "retry", Home: t.TempDir()}
+			cur := acc
+			cur.Native = tc.native
+			if tc.moved {
+				cur.Home = t.TempDir()
+			}
+			if err := a.st.AddAccount(cur); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.grantRetryAccount(acc); (err != nil) != (tc.moved || tc.native) {
+				t.Fatalf("retry validation returned %v", err)
+			}
+		})
+	}
+}

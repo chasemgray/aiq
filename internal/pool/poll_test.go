@@ -226,3 +226,43 @@ func TestClaudePollDropsRolledStatusLineWindows(t *testing.T) {
 		t.Fatalf("usage after a poll with no windows: %+v", got)
 	}
 }
+
+func TestClaudeDelayedPollCannotReplaceNewGrant(t *testing.T) {
+	for _, tc := range []struct{ name, reply string }{
+		{"old identity", "old@example.org"}, {"unavailable profile", ""}, {"changed profile", "third@example.org"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			acc := state.Account{ID: "claude/delay", Name: "delay", Home: t.TempDir(), Provider: "claude", Identity: "old@example.org"}
+			if err := st.AddAccount(acc); err != nil {
+				t.Fatal(err)
+			}
+			p := &Pool{St: st, Cfg: config.Default()}
+			now := time.Now()
+			fresh := &claude.Usage{Identity: "new@example.org", Windows: []state.Window{{Key: "short", Kind: state.KindShort, UsedPct: 100}}}
+			if err := p.saveClaudeUsage(acc, fresh, now); err != nil {
+				t.Fatal(err)
+			}
+			late := &claude.Usage{Identity: tc.reply, ResetCredits: 3, Extra: &state.ExtraUsage{Enabled: true}, Windows: []state.Window{{Key: "short", Kind: state.KindShort, UsedPct: 1}}}
+			if err := p.saveClaudeUsage(acc, late, now.Add(-time.Minute)); err == nil {
+				t.Fatal("stale grant accepted")
+			}
+			got, err := st.GetAccount(acc.ID)
+			if err != nil || got.Identity != fresh.Identity {
+				t.Fatal("identity changed", err)
+			}
+			ws, err := st.ListWindows(acc.ID)
+			if err != nil || len(ws) != 1 || ws[0].UsedPct != 100 {
+				t.Fatal("quota changed", err)
+			}
+			u, ok, err := st.GetUsage(acc.ID)
+			if err != nil || !ok || u.ResetCredits != 0 || u.Extra != nil {
+				t.Fatal("credits changed", err)
+			}
+		})
+	}
+}
