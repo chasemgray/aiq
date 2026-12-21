@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/orlenko/aiq/internal/pool"
+	"github.com/orlenko/aiq/internal/provider/claude"
 	"github.com/orlenko/aiq/internal/state"
 )
 
@@ -202,5 +204,40 @@ func TestDoctorPlanAccountFixUsesTargetIdentityForGrant(t *testing.T) {
 	}
 	if strings.Contains(steps, "b@example.com") {
 		t.Errorf("steps = %q, should not mention wrong grant identity b@example.com", steps)
+	}
+}
+
+func TestDoctorGrantRepairPersistsWithoutFollowupPoll(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		name := "disabled"
+		if enabled {
+			name = "enabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("AIQ_DATA_DIR", t.TempDir())
+			a, err := openApp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			acc := state.Account{ID: "claude/right@example.org", Name: "right@example.org", Provider: "claude", Identity: "wrong@example.org", Home: t.TempDir(), Enabled: enabled}
+			if err := a.st.AddAccount(acc); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.st.SetCLILogin(acc.ID, true, acc.Name, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			u, ok, err := a.st.GetUsage(acc.ID)
+			if err != nil || !ok || !pool.CLIMismatch(acc.Identity, u) || !a.claudeGrantLikelyWrong(acc, u) {
+				t.Fatal("grant repair was not indicated", err)
+			}
+			if err := a.adoptGrantIdentity(acc, &claude.Usage{Identity: u.CLIIdentity}); err != nil {
+				t.Fatal(err)
+			}
+			repaired, err := a.st.GetAccount(acc.ID)
+			if err != nil || repaired.Enabled != enabled || repaired.Identity != u.CLIIdentity || pool.CLIMismatch(repaired.Identity, u) {
+				t.Fatal("repair did not persist before optional follow-up poll", err)
+			}
+		})
 	}
 }
