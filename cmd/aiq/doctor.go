@@ -540,10 +540,14 @@ func (a *app) planAccountFix(f *doctorFix, acc state.Account, need accountNeeds)
 			if err != nil {
 				return fmt.Errorf("the saved grant does not poll: %w", err)
 			}
-			grantUnproven = false
-			if cur, err := a.st.GetAccount(acc.ID); err == nil {
-				a.adoptGrantIdentity(cur, u)
+			cur, err := a.st.GetAccount(acc.ID)
+			if err != nil {
+				return err
 			}
+			if err := a.adoptGrantIdentity(cur, u); err != nil {
+				return err
+			}
+			grantUnproven = false
 		}
 		if !acc.Enabled {
 			return nil

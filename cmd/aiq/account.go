@@ -732,7 +732,9 @@ func (a *app) accountAuthorize(id string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errGrantPollFailed, err)
 	}
-	a.adoptGrantIdentity(acc, u)
+	if err := a.adoptGrantIdentity(acc, u); err != nil {
+		return fmt.Errorf("%w: %w", errGrantPollFailed, err)
+	}
 	fmt.Printf("%s poll grant saved%s\n", id, identitySuffix(u.Identity))
 	return nil
 }
@@ -740,21 +742,30 @@ func (a *app) accountAuthorize(id string) error {
 // adoptGrantIdentity adopts a new grant's identity on the account, warns if
 // it disagrees with the CLI login or duplicates another account, and logs
 // the authorization.
-func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) {
+func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) error {
 	id := acc.ID
 	if u.Identity != "" {
-		usage, _, _ := a.st.GetUsage(id)
+		usage, _, err := a.st.GetUsage(id)
+		if err != nil {
+			return err
+		}
 		if usage.CLILogin == state.LoginIn && usage.CLIIdentity != "" && !strings.EqualFold(usage.CLIIdentity, u.Identity) {
 			fmt.Fprintf(os.Stderr, "WARNING: Claude Code in %s is logged in as %s but the poll grant belongs to %s. Redo one of them so they match: aiq account login %s / aiq account authorize %s\n",
 				id, usage.CLIIdentity, u.Identity, shellQuote(id), shellQuote(id))
 		}
-		if acc.Identity != u.Identity {
-			acc.Identity = u.Identity
-			a.st.UpdateAccount(acc)
+		if !strings.EqualFold(acc.Identity, u.Identity) {
+			err := a.st.AdoptGrant(acc, u.Identity, pool.SourceAIQ, u.Windows, state.Usage{
+				Plan: u.Plan, ResetCredits: u.ResetCredits, ResetCreditExpiry: u.ResetCreditExpiry,
+				ResetCreditID: u.ResetCreditID, Extra: u.Extra, ObservedAt: time.Now().Unix(),
+			})
+			if err != nil {
+				return err
+			}
 		}
 		a.warnDuplicateIdentity(acc, u.Identity, "authorize")
 	}
 	a.st.LogEvent("claude", acc.ID, "authorize", u.Identity, time.Now())
+	return nil
 }
 
 func (a *app) pollAndReport(ids ...string) error {

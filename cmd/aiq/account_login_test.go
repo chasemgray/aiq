@@ -236,3 +236,73 @@ func TestWarnDuplicateIdentityUsesProvidedIdentityAndCommand(t *testing.T) {
 		t.Errorf("expected login redo hint, got: %q", stderr)
 	}
 }
+
+func TestChangedGrantReplacesOnlyMatchingAccountQuota(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		moved, changed bool
+	}{
+		{name: "new grant"}, {name: "home changed", moved: true}, {name: "different grant won", changed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AIQ_DATA_DIR", t.TempDir())
+			a, err := openApp()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.close()
+			acc := state.Account{ID: "claude/test", Provider: "claude", Name: "test", Home: t.TempDir(), Identity: "old@example.org"}
+			if err := a.st.AddAccount(acc); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			if err := a.st.SetCLILogin(acc.ID, true, "new@example.org", now); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.st.SetUsageMeta(acc.ID, "previous", 2, "", now); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.st.SetExtraUsage(acc.ID, &state.ExtraUsage{Enabled: true, BalanceMinor: 100}); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.st.ReplaceWindows(acc.ID, "aiq", []state.Window{{Key: "old", Kind: state.KindWeekly, UsedPct: 10}}); err != nil {
+				t.Fatal(err)
+			}
+			cur := acc
+			cur.Priority = 7
+			if tc.moved {
+				cur.Home = t.TempDir()
+			}
+			if tc.changed {
+				cur.Identity = "other@example.org"
+			}
+			if err := a.st.UpdateAccount(cur); err != nil {
+				t.Fatal(err)
+			}
+			err = a.adoptGrantIdentity(acc, &claude.Usage{Identity: "new@example.org", Plan: "new", Windows: []state.Window{{Key: "short", Kind: state.KindShort, UsedPct: 100}}})
+			reject := tc.moved || tc.changed
+			if (err != nil) != reject {
+				t.Fatalf("grant result: %v", err)
+			}
+			got, err := a.st.GetAccount(acc.ID)
+			if err != nil || got.Home != cur.Home || got.Priority != 7 {
+				t.Fatal("lost account edits", err)
+			}
+			ws, err := a.st.ListWindows(acc.ID)
+			if err != nil || len(ws) != 1 {
+				t.Fatal("windows", err)
+			}
+			u, ok, err := a.st.GetUsage(acc.ID)
+			if err != nil || !ok || u.CLIIdentity != "new@example.org" || u.CLILogin != state.LoginIn {
+				t.Fatal("lost CLI login", err)
+			}
+			if reject {
+				if got.Identity != cur.Identity || ws[0].Key != "old" || u.Extra == nil || u.ResetCredits != 2 {
+					t.Fatal("changed a different grant")
+				}
+			} else if got.Identity != "new@example.org" || ws[0].Key != "short" || ws[0].UsedPct != 100 || u.Plan != "new" || u.Extra != nil || u.ResetCredits != 0 {
+				t.Fatal("new identity retained previous grant data")
+			}
+		})
+	}
+}
