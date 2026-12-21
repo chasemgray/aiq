@@ -13,6 +13,28 @@ import (
 	"github.com/orlenko/aiq/internal/tmux"
 )
 
+func TestClaudeTakeoverRequiresMatchingResume(t *testing.T) {
+	base := runFlags{long: true, account: "next", takeover: 7, predecessor: "claude:0000-aaaa", resumeSession: "0000-aaaa"}
+	if !base.resumesClaudeTakeover("claude") || base.resumesClaudeTakeover("codex") {
+		t.Fatal("takeover must target Claude")
+	}
+	for name, change := range map[string]func(*runFlags){
+		"ordinary":       func(f *runFlags) { f.long = false },
+		"manual":         func(f *runFlags) { f.takeover = 0 },
+		"no target":      func(f *runFlags) { f.account = "" },
+		"fresh fallback": func(f *runFlags) { f.resumeSession = "" },
+		"cross-provider": func(f *runFlags) { f.predecessor = "codex:0000-aaaa" },
+		"unrelated":      func(f *runFlags) { f.resumeSession = "0000-bbbb" },
+		"no predecessor": func(f *runFlags) { f.predecessor = "" },
+	} {
+		f := base
+		change(&f)
+		if f.resumesClaudeTakeover("claude") {
+			t.Errorf("%s launch treated as a resumed Claude takeover", name)
+		}
+	}
+}
+
 func TestParseLongArgs(t *testing.T) {
 	for _, tt := range []struct {
 		name    string

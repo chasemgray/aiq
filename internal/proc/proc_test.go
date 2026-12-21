@@ -3,9 +3,36 @@ package proc
 import (
 	"os"
 	"os/exec"
+	"slices"
 	"testing"
 	"time"
 )
+
+func TestClaudeAccountSwitchEnvironment(t *testing.T) {
+	for _, value := range []string{"", "0", "1"} {
+		explicit := []string{claudeDialog + "=" + value}
+		if got := WithClaudeAccountSwitch(explicit); !slices.Equal(got, explicit) {
+			t.Fatalf("overrode caller's %q", value)
+		}
+		t.Setenv(claudeDialog, value)
+		t.Setenv(claudeDialogMarker, "")
+		if !slices.Contains(ProviderEnv(false), explicit[0]) {
+			t.Fatalf("dropped caller's %q", value)
+		}
+	}
+	t.Setenv(claudeDialog, "1")
+	t.Setenv(claudeDialogMarker, "1")
+	for _, inherit := range []bool{false, true} {
+		env := ProviderEnv(inherit)
+		if slices.Contains(env, claudeDialog+"=1") || slices.Contains(env, claudeDialogMarker+"=1") {
+			t.Fatal("nested provider inherited takeover consent")
+		}
+	}
+	t.Setenv(claudeDialog, "0")
+	if !slices.Contains(ProviderEnv(false), claudeDialog+"=0") {
+		t.Fatal("dropped the caller's override inside a takeover")
+	}
+}
 
 // TestHelperSleep is the process TestEnvironReadsAnotherProcess inspects:
 // the test binary itself, since macOS hides the environment of system

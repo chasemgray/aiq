@@ -17,6 +17,7 @@ import (
 	"github.com/orlenko/aiq/internal/filelock"
 	"github.com/orlenko/aiq/internal/fsutil"
 	"github.com/orlenko/aiq/internal/paths"
+	"github.com/orlenko/aiq/internal/proc"
 )
 
 const Prefix = "herdr:"
@@ -369,6 +370,7 @@ func Records() ([]Record, error) {
 // ChildEnv removes inherited routing/bypass/exec-chain state from a persistent
 // core or routed parent. Only the data/config selectors survive the AIQ prefix.
 func ChildEnv(env []string, ref string, generation uint64) []string {
+	env = proc.WithoutClaudeAccountSwitch(env)
 	blocked := map[string]bool{"ANTHROPIC_API_KEY": true, "ANTHROPIC_AUTH_TOKEN": true, "CLAUDE_CODE_OAUTH_TOKEN": true, "OPENAI_API_KEY": true, "CODEX_API_KEY": true, "CODEX_ACCESS_TOKEN": true, "GEMINI_API_KEY": true, "GOOGLE_API_KEY": true, "GOOGLE_APPLICATION_CREDENTIALS": true, "COPILOT_API_KEY": true, "COPILOT_GITHUB_TOKEN": true, "TMUX": true, "TMUX_PANE": true, "STY": true}
 	out := without(env, func(k string) bool {
 		return blocked[k] || (strings.HasPrefix(k, "AIQ_") && k != "AIQ_DATA_DIR" && k != "AIQ_CONFIG")

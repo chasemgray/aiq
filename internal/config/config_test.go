@@ -36,6 +36,29 @@ func writeConfig(t *testing.T, body string) {
 	t.Setenv("AIQ_CONFIG", path)
 }
 
+func TestClaudeAutoAccountSwitchIsOptIn(t *testing.T) {
+	for _, setting := range []string{"", "false", "true"} {
+		body := "version = 2\n[long]\n"
+		if setting != "" {
+			body += "claude_auto_account_switch = " + setting + "\n"
+		}
+		writeConfig(t, body)
+		c, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.Long.ClaudeAutoAccountSwitch != (setting == "true") {
+			t.Fatalf("unexpected Claude takeover setting for %q", setting)
+		}
+		if err := Save(c); err != nil {
+			t.Fatal(err)
+		}
+		if after, err := Load(); err != nil || after.Long.ClaudeAutoAccountSwitch != c.Long.ClaudeAutoAccountSwitch {
+			t.Fatalf("setting %q failed to round-trip: %v", setting, err)
+		}
+	}
+}
+
 // The key that wrapped every session of a provider is gone; a config still
 // carrying it has to say so rather than silently doing nothing.
 func TestLoadRejectsTheOldWrapperKey(t *testing.T) {
