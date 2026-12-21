@@ -231,7 +231,14 @@ func TestDoctorGrantRepairPersistsWithoutFollowupPoll(t *testing.T) {
 			if err != nil || !ok || !pool.CLIMismatch(acc.Identity, u) || !a.claudeGrantLikelyWrong(acc, u) {
 				t.Fatal("grant repair was not indicated", err)
 			}
-			if err := a.adoptGrantIdentity(acc, &claude.Usage{Identity: u.CLIIdentity}); err != nil {
+			if err := a.adoptGrantIdentity(acc, &claude.Usage{}); err == nil {
+				t.Fatal("a missing profile cannot prove the repair")
+			}
+			cur, err := a.grantRetryAccount(acc)
+			if err != nil || cur.Identity != acc.Identity {
+				t.Fatal("unverified grant changed identity", err)
+			}
+			if err := a.adoptGrantIdentity(cur, &claude.Usage{Identity: u.CLIIdentity}); err != nil {
 				t.Fatal(err)
 			}
 			repaired, err := a.st.GetAccount(acc.ID)
