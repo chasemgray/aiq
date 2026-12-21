@@ -199,11 +199,30 @@ func (a *app) doctorChecks() *doctorReport {
 			"Open a new terminal so the change takes effect.",
 		},
 	}
-	_, shimErr := os.Stat(filepath.Join(shimDir, "claude"))
-	r.check(shimErr == nil, shimsFix, "shims installed in %s", shimDir)
-	r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
-	if which, err := exec.LookPath("claude"); err == nil {
-		r.check(strings.HasPrefix(which, shimDir), pathFix, "`claude` on PATH resolves to %s", which)
+	enabledShims := a.cfg.ShimProviders()
+	if len(enabledShims) > 0 {
+		var missing []string
+		for _, p := range enabledShims {
+			if _, err := os.Stat(filepath.Join(shimDir, p)); err != nil {
+				missing = append(missing, p)
+			}
+		}
+		if len(missing) == 0 {
+			r.check(true, shimsFix, "shims installed in %s (%s)", shimDir, strings.Join(enabledShims, ", "))
+		} else {
+			r.check(false, shimsFix, "shims missing in %s: %s", shimDir, strings.Join(missing, ", "))
+		}
+		r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
+		for _, p := range enabledShims {
+			if which, err := exec.LookPath(p); err == nil {
+				r.check(strings.HasPrefix(which, shimDir), pathFix, "`%s` on PATH resolves to %s", p, which)
+			}
+		}
+	} else {
+		r.check(true, nil, "provider shims disabled in %s", paths.ConfigFile())
+		if len(a.cfg.Launchers) > 0 {
+			r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
+		}
 	}
 
 	_, installed, _ := claude.InstalledStatusline(paths.RealClaudeHome())

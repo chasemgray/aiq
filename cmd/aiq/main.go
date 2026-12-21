@@ -143,7 +143,7 @@ Sessions in this directory (Claude, Codex and Antigravity transcripts):
                                     --follow reads that file (tmux bindings: aiq convo --help)
 
 Machine:
-  aiq shim install|uninstall|path
+  aiq shim install [--providers <list>]|uninstall|path
   aiq statusline install|uninstall|status [claude|agy]
                                    status-line multiplexer (live quota feed; how agy is polled)
   aiq daemon run|install|uninstall|status
