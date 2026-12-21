@@ -527,6 +527,9 @@ func cmdRun(provider string, args []string) error {
 
 		if mode == state.ModeLong {
 			env = append(env, "AIQ_LONG=1", "AIQ_LEASE="+strconv.FormatInt(leaseID, 10))
+			if a.cfg.Long.ClaudeAutoAccountSwitch && f.resumesClaudeTakeover(provider) {
+				env = proc.WithClaudeAccountSwitch(env)
+			}
 			if native {
 				generation, _ := strconv.ParseUint(os.Getenv("AIQ_TERMINAL_GENERATION"), 10, 64)
 				if err := herdr.Register(lease.Pane, generation, leaseID, launchID, f.fallback); err != nil {
@@ -594,6 +597,13 @@ func refusalToken(err error) string {
 		return ee.token
 	}
 	return ""
+}
+
+// A fresh fallback still names the predecessor, and a manual resume still
+// names a session. Only a supervised resume of that predecessor needs consent.
+func (f runFlags) resumesClaudeTakeover(provider string) bool {
+	return provider == "claude" && f.long && f.takeover > 0 && f.account != "" &&
+		f.resumeSession != "" && f.predecessor == "claude:"+f.resumeSession
 }
 
 // predecessorOf is the session a long takeover continues, as --predecessor

@@ -226,6 +226,9 @@ type Auto struct {
 
 // Long configures supervised long-running sessions (`aiq long`).
 type Long struct {
+	// ClaudeAutoAccountSwitch lets a Claude takeover continue its conversation
+	// on the next account without asking for confirmation.
+	ClaudeAutoAccountSwitch bool `toml:"claude_auto_account_switch"`
 	// DrainPct: when the account's tightest binding window has this much or
 	// less remaining, the session is asked to wrap up.
 	DrainPct float64 `toml:"drain_pct"`
