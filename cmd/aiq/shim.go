@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"os"
@@ -77,6 +78,31 @@ func parseShimInstallArgs(args []string) ([]string, bool, error) {
 	return providers, set, nil
 }
 
+// Only modify files that aiq installed as provider shims.
+func checkProviderShim(path, name string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("unexpected file type at %s", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	s := bufio.NewScanner(f)
+	managed := s.Scan() && s.Text() == "#!/bin/sh" && s.Scan() && strings.HasPrefix(s.Text(), "# AIQ_SHIM: routes "+name+" ")
+	f.Close()
+	if !managed {
+		return fmt.Errorf("refusing to modify an unrecognized file at %s", path)
+	}
+	return nil
+}
+
 func cmdShim(args []string) error {
 	if len(args) == 0 {
 		return fmt.Errorf("usage: aiq shim install [--providers <list>]|uninstall|path")
@@ -97,6 +123,11 @@ func cmdShim(args []string) error {
 		cfg, err := config.Load()
 		if err != nil {
 			return err
+		}
+		for _, name := range config.Providers {
+			if err := checkProviderShim(filepath.Join(dir, name), name); err != nil {
+				return err
+			}
 		}
 		if hasFlag {
 			want := map[string]bool{}
@@ -122,10 +153,15 @@ func cmdShim(args []string) error {
 		for _, name := range config.Providers {
 			path := filepath.Join(dir, name)
 			if !cfg.ShimEnabled(name) {
-				os.Remove(path)
+				if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("remove disabled %s shim: %w", name, err)
+				}
 				continue
 			}
 			if err := os.WriteFile(path, []byte(fmt.Sprintf(shimScript, name, self)), 0o755); err != nil {
+				return err
+			}
+			if err := os.Chmod(path, 0o755); err != nil {
 				return err
 			}
 			enabled = append(enabled, name)

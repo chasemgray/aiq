@@ -74,3 +74,106 @@ func TestParseShimInstallArgsRejectsBadInput(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorSelectedShims(t *testing.T) {
+	if goos == "windows" {
+		t.Skip("no provider shims")
+	}
+	for _, tc := range []struct {
+		name                            string
+		shadow, stale, missing, nonexec bool
+		want                            string
+	}{
+		{name: "enabled only"},
+		{name: "similar path prefix", shadow: true, want: "path"},
+		{name: "disabled remains", stale: true, want: "shims"},
+		{name: "missing", missing: true, want: "shims"},
+		{name: "not executable", nonexec: true, want: "shims"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("AIQ_DATA_DIR", root)
+			t.Setenv("AIQ_CONFIG", filepath.Join(root, "config.toml"))
+			if err := cmdShim([]string{"install", "--providers", "claude"}); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := paths.ShimsDir()
+			t.Setenv("PATH", dir)
+			shim := filepath.Join(dir, "claude")
+			if tc.shadow {
+				if err := os.Mkdir(dir+"-other", 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir+"-other", "claude"), []byte("#!/bin/sh\n"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", dir+"-other"+string(os.PathListSeparator)+dir)
+			}
+			if tc.stale {
+				if err := os.MkdirAll(filepath.Join(dir, "codex", "keep"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := cmdShim([]string{"install"}); err == nil {
+					t.Fatal("failed removal reported success")
+				}
+			}
+			if tc.missing {
+				if err := os.Remove(shim); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.nonexec {
+				if err := os.Chmod(shim, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &doctorReport{byKey: map[string]*doctorFix{}}
+			(&app{cfg: cfg}).checkProviderShims(r, &doctorFix{key: "shims"})
+			if tc.want == "" && len(r.fixes) != 0 || tc.want != "" && r.byKey[tc.want] == nil {
+				t.Fatalf("wanted fix %q, got %v", tc.want, r.byKey)
+			}
+		})
+	}
+}
+
+func TestShimInstallLeavesUnmanagedFilesAlone(t *testing.T) {
+	if goos == "windows" {
+		t.Skip("no provider shims")
+	}
+	for _, name := range []string{"file", "symlink"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("AIQ_DATA_DIR", root)
+			t.Setenv("AIQ_CONFIG", filepath.Join(root, "config.toml"))
+			dir := paths.ShimsDir()
+			if err := os.MkdirAll(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "codex")
+			if name == "symlink" {
+				target := filepath.Join(root, "original")
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(path, []byte("custom"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, providers := range []string{"claude", "codex"} {
+				if err := cmdShim([]string{"install", "--providers", providers}); err == nil {
+					t.Fatal("accepted unmanaged file")
+				}
+				if got, err := os.ReadFile(path); err != nil || string(got) != "custom" {
+					t.Fatal("changed unmanaged file")
+				}
+				if _, err := os.Stat(paths.ConfigFile()); !os.IsNotExist(err) {
+					t.Fatal("saved selection before preflight")
+				}
+			}
+		})
+	}
+}
