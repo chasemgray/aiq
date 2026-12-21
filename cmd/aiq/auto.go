@@ -253,6 +253,18 @@ func (a *app) autoLongFallback(provider string, f runFlags) string {
 	return strings.Join(order, ",")
 }
 
+// Use the same policy and candidates to see whether preference changed the
+// winner. This keeps higher-priority rules (cost, floors, credits) intact.
+func describeAutoPick(pick selector.Ranked, policies map[string]selector.Policy, candidates []selector.Candidate, prefer []string) string {
+	if len(prefer) != 0 {
+		without := rankAuto(policies, candidates, nil)
+		if len(without) > 0 && without[0].ID != pick.ID {
+			return "preferred provider"
+		}
+	}
+	return describeRankedPick(pick)
+}
+
 func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, nativePlan bool) (state.Account, []string, string, error) {
 	now := time.Now()
 	policies := map[string]selector.Policy{}
@@ -324,10 +336,10 @@ func (a *app) selectAutoAccount(mode string, f runFlags, tried map[string]bool, 
 					loginProblems[acc.ID] = true
 					continue
 				}
-			} else {
-				a.st.TouchSelected(acc.ID, now.Unix())
+				return acc, notes, "", nil
 			}
-			return acc, notes, describeRankedPick(r), nil
+			a.st.TouchSelected(acc.ID, now.Unix())
+			return acc, notes, describeAutoPick(r, policies, candidates, a.cfg.Selection.Prefer), nil
 		}
 		if strings.HasPrefix(r.Reason, "at worker cap") {
 			token = "at-worker-cap"
