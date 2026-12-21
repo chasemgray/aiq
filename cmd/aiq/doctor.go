@@ -140,6 +140,58 @@ func cmdDoctor(args []string) error {
 	return nil
 }
 
+func (a *app) checkProviderShims(r *doctorReport, shimsFix *doctorFix) {
+	shimDir := paths.ShimsDir()
+	onPath := false
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		if d == shimDir {
+			onPath = true
+			break
+		}
+	}
+	pathLine := fmt.Sprintf("export PATH=%q:$PATH", shimDir)
+	rc := shellRC()
+	pathFix := &doctorFix{
+		key:   "path",
+		title: "Put the shim dir first on PATH",
+		steps: []string{
+			fmt.Sprintf("Add this line at the end of %s:\n\n       %s\n", rc, pathLine),
+			"Open a new terminal so the change takes effect.",
+		},
+	}
+	enabledShims := a.cfg.ShimProviders()
+	for _, name := range config.Providers {
+		if !a.cfg.ShimEnabled(name) {
+			if _, err := os.Lstat(filepath.Join(shimDir, name)); !os.IsNotExist(err) {
+				r.check(false, shimsFix, "disabled %s shim still present or inaccessible", name)
+			}
+		}
+	}
+	if len(enabledShims) > 0 {
+		var missing []string
+		for _, p := range enabledShims {
+			if _, err := exec.LookPath(filepath.Join(shimDir, p)); err != nil {
+				missing = append(missing, p)
+			}
+		}
+		if len(missing) == 0 {
+			r.check(true, shimsFix, "shims installed in %s (%s)", shimDir, strings.Join(enabledShims, ", "))
+		} else {
+			r.check(false, shimsFix, "shims missing in %s: %s", shimDir, strings.Join(missing, ", "))
+		}
+		r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
+		for _, p := range enabledShims {
+			which, err := exec.LookPath(p)
+			r.check(err == nil && filepath.Clean(which) == filepath.Join(shimDir, p), pathFix, "`%s` on PATH resolves to %s", p, orErr(which, err))
+		}
+	} else {
+		r.check(true, nil, "provider shims disabled in %s", paths.ConfigFile())
+		if len(a.cfg.Launchers) > 0 {
+			r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
+		}
+	}
+}
+
 // doctorChecks runs every check and works out the fix for each failure.
 func (a *app) doctorChecks() *doctorReport {
 	r := &doctorReport{byKey: map[string]*doctorFix{}}
@@ -157,7 +209,7 @@ func (a *app) doctorChecks() *doctorReport {
 		key:     "shims",
 		title:   "Write the PATH shims",
 		command: "aiq shim install",
-		steps:   []string{"aiq writes a shim for each CLI and launcher into " + paths.ShimsDir() + "."},
+		steps:   []string{"aiq updates enabled CLI and launcher shims in " + paths.ShimsDir() + " and removes disabled provider shims."},
 		run:     func() error { return cmdShim([]string{"install"}) },
 	}
 
@@ -181,30 +233,7 @@ func (a *app) doctorChecks() *doctorReport {
 		}
 	}
 
-	shimDir := paths.ShimsDir()
-	onPath := false
-	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
-		if d == shimDir {
-			onPath = true
-			break
-		}
-	}
-	pathLine := fmt.Sprintf("export PATH=%q:$PATH", shimDir)
-	rc := shellRC()
-	pathFix := &doctorFix{
-		key:   "path",
-		title: "Put the shim dir first on PATH",
-		steps: []string{
-			fmt.Sprintf("Add this line at the end of %s:\n\n       %s\n", rc, pathLine),
-			"Open a new terminal so the change takes effect.",
-		},
-	}
-	_, shimErr := os.Stat(filepath.Join(shimDir, "claude"))
-	r.check(shimErr == nil, shimsFix, "shims installed in %s", shimDir)
-	r.check(onPath, pathFix, "shim dir on PATH (%s)", pathLine)
-	if which, err := exec.LookPath("claude"); err == nil {
-		r.check(strings.HasPrefix(which, shimDir), pathFix, "`claude` on PATH resolves to %s", which)
-	}
+	a.checkProviderShims(r, shimsFix)
 
 	_, installed, _ := claude.InstalledStatusline(paths.RealClaudeHome())
 	r.check(installed, &doctorFix{
