@@ -599,6 +599,14 @@ func (s *Store) ReplaceWindows(accountID, source string, ws []Window) error {
 		tx.Rollback()
 		return err
 	}
+	if err := insertWindows(tx, accountID, source, ws); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertWindows(tx *sql.Tx, accountID, source string, ws []Window) error {
 	for _, w := range ws {
 		w.AccountID = accountID
 		w.Source = source
@@ -606,9 +614,50 @@ func (s *Store) ReplaceWindows(accountID, source string, ws []Window) error {
 			`INSERT OR REPLACE INTO windows (account_id, key, label, kind, scope, used_pct, resets_at, window_seconds, severity, source, observed_at)
 			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			w.AccountID, w.Key, w.Label, w.Kind, w.Scope, w.UsedPct, w.ResetsAt, w.WindowSeconds, w.Severity, w.Source, w.ObservedAt); err != nil {
-			tx.Rollback()
 			return err
 		}
+	}
+	return nil
+}
+
+// AdoptGrant replaces the previous grant's telemetry with the first poll of
+// the new identity. Keep the CLI login, its cooldown and unrelated account
+// edits made while the browser was open.
+func (s *Store) AdoptGrant(acc Account, identity, source string, ws []Window, u Usage) error {
+	var extra any
+	if u.Extra != nil {
+		data, err := json.Marshal(u.Extra)
+		if err != nil {
+			return err
+		}
+		extra = string(data)
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE accounts SET identity = ? WHERE id = ? AND provider = 'claude' AND home = ? AND COALESCE(identity,'') IN (?,?)`, identity, acc.ID, acc.Home, acc.Identity, identity)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("account changed during authorization; check the login and grant again")
+	}
+	if _, err := tx.Exec(`DELETE FROM windows WHERE account_id = ?`, acc.ID); err != nil {
+		return err
+	}
+	if err := insertWindows(tx, acc.ID, source, ws); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO usage(account_id,plan,reset_credits,reset_credit_expires_at,reset_credit_id,extra_usage,poll_error,observed_at)
+		VALUES (?,?,?,?,?,?,'',?)
+		ON CONFLICT(account_id) DO UPDATE SET plan=excluded.plan, reset_credits=excluded.reset_credits,
+		reset_credit_expires_at=excluded.reset_credit_expires_at, reset_credit_id=excluded.reset_credit_id,
+		extra_usage=excluded.extra_usage, poll_error='', observed_at=excluded.observed_at`,
+		acc.ID, u.Plan, u.ResetCredits, u.ResetCreditExpiry, u.ResetCreditID, extra, u.ObservedAt)
+	if err != nil {
+		return err
 	}
 	return tx.Commit()
 }

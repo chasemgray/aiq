@@ -602,9 +602,10 @@ func (a *app) accountLogin(id string) error {
 		// With a poll grant, the identity is the account whose quota aiq
 		// reads. A login as someone else must not overwrite it, or the
 		// mismatch that holds the account from routing would vanish.
+		who = email
 		if acc.Identity != "" && claude.HasGrant(acc.Home) && !strings.EqualFold(email, acc.Identity) {
 			fmt.Fprintf(os.Stderr, "aiq: warning: %s is now logged in as %s, but its quota poll reads %s; aiq will not route to it until they match.\n"+
-				"aiq: log in again as %s, or if the account really changed hands, run: aiq account authorize %s\n", id, email, acc.Identity, acc.Identity, id)
+				"aiq: log in again as %s, or if the account really changed hands, run: aiq account authorize %s\n", id, email, acc.Identity, acc.Identity, shellQuote(id))
 			break
 		}
 		acc.Identity = email
@@ -655,10 +656,11 @@ func (a *app) accountLogin(id string) error {
 			return err
 		}
 	}
+	loggedIn := cmp.Or(who, acc.Identity)
 	a.st.UpdateAccount(acc)
-	a.st.LogEvent(acc.Provider, acc.ID, "login", acc.Identity, time.Now())
-	a.warnDuplicateIdentity(acc)
-	fmt.Printf("%s logged in%s\n", id, identitySuffix(cmp.Or(who, acc.Identity)))
+	a.st.LogEvent(acc.Provider, acc.ID, "login", loggedIn, time.Now())
+	a.warnDuplicateIdentity(acc, loggedIn, "login")
+	fmt.Printf("%s logged in%s\n", id, identitySuffix(loggedIn))
 	return nil
 }
 
@@ -698,7 +700,7 @@ func (a *app) accountAuthorizeCodex(acc state.Account) error {
 	a.st.SetCLILogin(acc.ID, true, email, now)
 	a.st.LogEvent(acc.Provider, acc.ID, "login", fmt.Sprintf("identity confirmed: was %s, now %s", cmp.Or(was, "none"), email), now)
 	fmt.Printf("%s identity: was %s, now %s\n", acc.ID, cmp.Or(was, "none"), email)
-	a.warnDuplicateIdentity(acc)
+	a.warnDuplicateIdentity(acc, email, "login")
 	return nil
 }
 
@@ -730,27 +732,40 @@ func (a *app) accountAuthorize(id string) error {
 	if err != nil {
 		return fmt.Errorf("%w: %w", errGrantPollFailed, err)
 	}
-	a.adoptGrantIdentity(acc, u)
+	if err := a.adoptGrantIdentity(acc, u); err != nil {
+		return fmt.Errorf("%w: %w", errGrantPollFailed, err)
+	}
 	fmt.Printf("%s poll grant saved%s\n", id, identitySuffix(u.Identity))
 	return nil
 }
 
-// adoptGrantIdentity checks a new grant's first poll against the account:
-// it warns when the grant and the CLI are different people, and gives an
-// account with no identity yet the grant's.
-func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) {
+// adoptGrantIdentity adopts a new grant's identity on the account, warns if
+// it disagrees with the CLI login or duplicates another account, and logs
+// the authorization.
+func (a *app) adoptGrantIdentity(acc state.Account, u *claude.Usage) error {
 	id := acc.ID
 	if u.Identity != "" {
-		if acc.Identity != "" && !strings.EqualFold(acc.Identity, u.Identity) {
+		usage, _, err := a.st.GetUsage(id)
+		if err != nil {
+			return err
+		}
+		if usage.CLILogin == state.LoginIn && usage.CLIIdentity != "" && !strings.EqualFold(usage.CLIIdentity, u.Identity) {
 			fmt.Fprintf(os.Stderr, "WARNING: Claude Code in %s is logged in as %s but the poll grant belongs to %s. Redo one of them so they match: aiq account login %s / aiq account authorize %s\n",
-				id, acc.Identity, u.Identity, id, id)
+				id, usage.CLIIdentity, u.Identity, shellQuote(id), shellQuote(id))
 		}
-		if acc.Identity == "" {
-			acc.Identity = u.Identity
-			a.st.UpdateAccount(acc)
+		if !strings.EqualFold(acc.Identity, u.Identity) {
+			err := a.st.AdoptGrant(acc, u.Identity, pool.SourceAIQ, u.Windows, state.Usage{
+				Plan: u.Plan, ResetCredits: u.ResetCredits, ResetCreditExpiry: u.ResetCreditExpiry,
+				ResetCreditID: u.ResetCreditID, Extra: u.Extra, ObservedAt: time.Now().Unix(),
+			})
+			if err != nil {
+				return err
+			}
 		}
+		a.warnDuplicateIdentity(acc, u.Identity, "authorize")
 	}
 	a.st.LogEvent("claude", acc.ID, "authorize", u.Identity, time.Now())
+	return nil
 }
 
 func (a *app) pollAndReport(ids ...string) error {
@@ -778,15 +793,15 @@ func identitySuffix(email string) string {
 }
 
 // warnDuplicateIdentity flags two accounts that authenticated as one login.
-func (a *app) warnDuplicateIdentity(acc state.Account) {
-	if acc.Identity == "" {
+func (a *app) warnDuplicateIdentity(acc state.Account, identity, redoCmd string) {
+	if identity == "" {
 		return
 	}
 	accounts, _ := a.st.ListAccounts(acc.Provider)
 	for _, other := range accounts {
-		if other.ID != acc.ID && strings.EqualFold(other.Identity, acc.Identity) {
-			fmt.Fprintf(os.Stderr, "WARNING: %s and %s are both %s — the browser authorized the account it was already signed in as. Sign out of the provider and run: aiq account login %s\n",
-				acc.ID, other.ID, acc.Identity, acc.ID)
+		if other.ID != acc.ID && strings.EqualFold(other.Identity, identity) {
+			fmt.Fprintf(os.Stderr, "WARNING: %s and %s are both %s — the browser authorized the account it was already signed in as. Sign out of the provider and run: aiq account %s %s\n",
+				acc.ID, other.ID, identity, redoCmd, shellQuote(acc.ID))
 		}
 	}
 }
