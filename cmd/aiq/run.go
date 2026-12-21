@@ -443,7 +443,7 @@ func cmdRun(provider string, args []string) error {
 			env = proc.SanitizeEnv(env, "CLAUDE_CODE_EFFORT_LEVEL")
 		}
 		if auto || mode != state.ModeWorker || attempts > 1 {
-			fmt.Fprintln(os.Stderr, a.launchBanner(provider, acc, pickReason, time.Now(), stderrStyled()))
+			fmt.Fprintln(os.Stderr, a.launchBanner(acc, pickReason, f.launchScope(a.pool.ModelScope(provider)), time.Now(), mode != state.ModeWorker && term.IsTerminal(int(os.Stderr.Fd())), stderrStyled()))
 		}
 		if mode == state.ModeLong && f.takeover == 0 {
 			if w := a.floorWarning(provider, acc.ID, time.Now()); w != "" {
@@ -825,16 +825,7 @@ func (a *app) selectAccount(provider, mode string, f runFlags, workspace string,
 	if mode == state.ModeLong {
 		pol.FloorPct = a.cfg.Long.DrainPct
 	}
-	switch {
-	case f.modelTier != nil:
-		// The tier names the model, so its scope replaces the one the
-		// provider's default model implies, even when it has none.
-		pol.ModelScope = f.modelScope
-	case strings.EqualFold(f.modelScope, "none"):
-		pol.ModelScope = ""
-	case f.modelScope != "":
-		pol.ModelScope = f.modelScope
-	}
+	pol.ModelScope = f.launchScope(pol.ModelScope)
 	pol.AffinityID = affinity
 	if f.account != "" && len(tried) == 0 {
 		// --account takes a bare name, and an id (claude/claude3) too, so a
@@ -972,6 +963,20 @@ func (a *app) floorWarning(provider, accountID string, now time.Time) string {
 	return ""
 }
 
+func (f runFlags) launchScope(defaultScope string) string {
+	switch {
+	case f.modelTier != nil:
+		// The tier names the model, so its scope replaces the one the
+		// provider's default model implies, even when it has none.
+		return f.modelScope
+	case strings.EqualFold(f.modelScope, "none"):
+		return ""
+	case f.modelScope != "":
+		return f.modelScope
+	}
+	return defaultScope
+}
+
 func stderrStyled() bool {
 	return os.Getenv("NO_COLOR") == "" && term.IsTerminal(int(os.Stderr.Fd()))
 }
@@ -985,7 +990,7 @@ func describePick(pol selector.Policy, res selector.Result) string {
 			if r.ResetCreditReady {
 				return "draining for reset credit"
 			}
-			if pol.Sticky && pol.AffinityID != "" && pol.SkipID == "" && res.ID == pol.AffinityID {
+			if res.Pinned {
 				return "workspace pinned"
 			}
 			return describeRankedPick(r)
@@ -1000,8 +1005,10 @@ func describeRankedPick(r selector.Ranked) string {
 		return "draining for reset credit"
 	case r.Rung == selector.RungExtra:
 		return "extra usage"
+	case r.Rung > selector.RungExtra:
+		return "last-resort provider"
 	case r.Score > 0:
-		return fmt.Sprintf("most perishable (%.1f/h)", r.Score)
+		return fmt.Sprintf("perishability score %.1f", r.Score)
 	}
 	return ""
 }
@@ -1026,17 +1033,21 @@ func formatResetShort(resetsAt int64, now time.Time) string {
 	}
 }
 
-func (a *app) launchBanner(provider string, acc state.Account, reason string, now time.Time, styled bool) string {
-	label := a.cfg.Display.Labels[acc.ID]
-	if label == "" {
-		label = acc.Identity
+func (a *app) launchBanner(acc state.Account, reason, scope string, now time.Time, showLabel, styled bool) string {
+	// Redirected stderr and worker output can end up in logs.
+	label := ""
+	if showLabel {
+		label = a.cfg.Display.Labels[acc.ID]
+		if label == "" {
+			label = acc.Identity
+		}
 	}
 	ws, _ := a.st.ListWindows(acc.ID)
-	scope := strings.ToLower(a.pool.ModelScope(provider))
+	scope = strings.ToLower(scope)
 	var binding []state.Window
 	spent := false
 	for _, w := range ws {
-		if w.UsedPct < 0 || (w.Kind != state.KindShort && w.Kind != state.KindWeekly) {
+		if w.UsedPct < 0 || (w.ResetsAt > 0 && w.ResetsAt <= now.Unix()) || (w.Kind != state.KindShort && w.Kind != state.KindWeekly) {
 			continue
 		}
 		if w.Scope != "" && (scope == "" || !strings.Contains(strings.ToLower(w.Scope), scope)) {
